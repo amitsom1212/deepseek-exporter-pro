@@ -21,7 +21,7 @@ import { createPanelController } from './panel.js';
 import { getSettings } from '../core/settings.js';
 import { toast } from './ui.js';
 
-const BUILD_TAG = '1.0.1+2026-09';
+const BUILD_TAG = '1.2.1+2026-12';
 const LOG = (...args) => console.debug('[DSX]', ...args);
 
 LOG(`内容脚本已加载，构建 ${BUILD_TAG}，页面 ${location.host}`);
@@ -168,6 +168,13 @@ function pageProbe() {
       dshTreeItem: q('div[role="treeitem"]'),
       dshMarkdown: q('div[class*="_markdown"]'),
       dshThink: q('div[data-variant="think"]'),
+      // Gemini
+      gmUserQuery: q('user-query'),
+      gmModelResponse: q('model-response'),
+      gmMessageContent: q('message-content'),
+      gmThoughts: q('model-thoughts'),
+      gmScroller: q('infinite-scroller'),
+      gmConversationsList: q('conversations-list'),
       // 通用
       textarea: q('textarea'),
       bodyTextHead: (document.body && document.body.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80)

@@ -450,11 +450,11 @@ export const deepseekAdapter = {
    * 枚举侧边栏会话。
    * 侧边栏可能是虚拟列表，因此边滚边收集，并对 id 去重。
    */
-  async listSessions({ onProgress } = {}) {
+  async listSessions({ onProgress, boundary } = {}) {
     // 接口优先：翻页一次就能拿到全部会话（含 id 与标题），既不用点也不用滚
     if (await this.preferApi()) {
       try {
-        const list = await fetchSessionList({ onPage: onProgress });
+        const list = await fetchSessionList({ onPage: onProgress, boundary });
         if (list.length) {
           this.lastSource = 'api';
           console.debug(`[DSX] 接口模式获取会话列表：${list.length} 个`);

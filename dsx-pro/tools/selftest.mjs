@@ -17,11 +17,14 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { buildMarkdown, buildPlainText, buildJson, planImageFiles, buildBatchIndex } from '../src/core/exporter.js';
+import { buildMarkdown, buildPlainText, buildJson, planImageFiles, buildBatchIndex, buildFailureReport } from '../src/core/exporter.js';
 import { mdToDocxBuffer, protectMath, imageSizeFromBytes } from '../src/core/md2docx.js';
 import { createTurn, createImage, ROLE, SLOTS, allSlots } from '../src/core/model.js';
 import { safeName, safePath, dedupe, buildSubfolder, conversationBasename, stamp } from '../src/core/filename.js';
 import { normalizeRelPath, DEFAULT_SETTINGS } from '../src/core/settings.js';
+import { ReferenceCollector, normalizeRefUrl } from '../src/core/references.js';
+import { makeZipBlob } from '../src/core/zip.js';
+import { apiToTurns, isPagePastBoundary } from '../src/adapters/deepseek.api.js';
 import {
   normalizeBaseUrl, completionsEndpoint, originPattern, parseSubjects, subjectTree,
   parseClassifyResponse, matchSubject, categoryFolder, classifyCacheKey, requestClassification,
@@ -493,6 +496,85 @@ section('AI 归类 · 批量索引含分类');
   check('索引含分类统计', md.includes('## 分类统计') && md.includes('- 数学：1 个会话'), md.slice(-160));
   const md2 = buildBatchIndex([{ title: 'x', messageCount: 1, files: [] }], {});
   check('没有分类时不出现分类列', !md2.includes('分类') || !md2.includes('| 分类 |'));
+}
+
+/* ---------- 12. 引用来源收集与 DeepSeek SEARCH 解析 ---------- */
+section('引用来源与 DeepSeek SEARCH');
+{
+  check('URL 规范化去追踪参数与 hash',
+    normalizeRefUrl('https://example.com/a/b/?utm_source=x&spm=1#top') === 'https://example.com/a/b');
+  const rc = new ReferenceCollector();
+  const n1 = rc.add('', 'https://a.com/doc/');
+  const n2 = rc.add('文档 A', 'https://a.com/doc?utm_medium=cpc');
+  const n3 = rc.add('文档 B', 'https://b.com/x');
+  check('同一 URL 去重返回相同编号', n1 === 1 && n2 === 1);
+  check('不同 URL 递增编号', n3 === 2);
+  check('补充缺失标题', rc.renderMarkdown().includes('- [1] [文档 A](https://a.com/doc)'));
+
+  const mockData = {
+    chat_session: { current_message_id: 2 },
+    chat_messages: [
+      {
+        message_id: 1,
+        parent_id: null,
+        role: 'USER',
+        fragments: [{ id: 10, type: 'REQUEST', content: '查一下最新进展' }]
+      },
+      {
+        message_id: 2,
+        parent_id: 1,
+        role: 'ASSISTANT',
+        fragments: [
+          {
+            id: 20,
+            type: 'SEARCH',
+            content: 'SEARCH_RAW_SHOULD_NOT_LEAK',
+            results: [
+              { cite_index: 3, title: '信源三', url: 'https://ref3.example.com/?from=ds' },
+              { cite_index: 5, title: '信源五', url: 'https://ref5.example.com/' }
+            ]
+          },
+          { id: 21, type: 'THINK', content: '先看信源' },
+          { id: 22, type: 'RESPONSE', content: '结论见 [citation:3][citation:3] 与 [citation:5]。' }
+        ]
+      }
+    ]
+  };
+  const apiTurns = apiToTurns(mockData);
+  check('apiToTurns 生成 2 条消息', apiTurns.length === 2);
+  check('SEARCH 片段不污染回答正文', !apiTurns[1].answer.includes('SEARCH_RAW_SHOULD_NOT_LEAK'));
+  check('citation 重编号并去重', apiTurns[1].answer.includes('[1] 与 [2]'));
+  const { markdown } = buildMarkdown({ title: '检索测试', turns: apiTurns, slots: allSlots() });
+  check('Markdown 末尾输出 ### References', markdown.includes('### References') && markdown.includes('- [1] [信源三](https://ref3.example.com)'));
+  const { json } = buildJson({ title: '检索测试', turns: apiTurns, slots: allSlots() });
+  check('JSON 包含 references 数组', JSON.parse(json).references?.length === 2);
+}
+
+/* ---------- 13. 增量分页边界、失败清单与零依赖 ZIP ---------- */
+section('增量边界 / 失败清单 / 零依赖 ZIP');
+{
+  const boundary = new Date('2026-11-20T00:00:00Z').getTime();
+  check('整页在锚点之前时提前终止', isPagePastBoundary([
+    { updated_at: Math.floor(boundary / 1000) - 10 },
+    { updated_at: Math.floor(boundary / 1000) - 60 }
+  ], boundary) === true);
+  check('存在更新会话时不终止', isPagePastBoundary([
+    { updated_at: Math.floor(boundary / 1000) + 10 },
+    { updated_at: Math.floor(boundary / 1000) - 60 }
+  ], boundary) === false);
+
+  const failMd = buildFailureReport([{ id: 's1', title: '失败会话', error: 'HTTP 500' }], { site: 'chat.deepseek.com', time: '2026-11-26' });
+  check('失败清单包含会话标题与原因', failMd.includes('失败会话') && failMd.includes('HTTP 500'));
+
+  const blob = makeZipBlob([
+    { name: '01-测试.md', content: '# Hello\n世界' },
+    { name: 'sub/a.txt', content: 'abc' }
+  ]);
+  const buf = Buffer.from(await blob.arrayBuffer());
+  check('ZIP 具备 PK 头', buf[0] === 0x50 && buf[1] === 0x4b);
+  const { default: JSZip } = await import('jszip');
+  const parsedZip = await JSZip.loadAsync(buf);
+  check('ZIP 可被 JSZip 解析且保留中文文件名', (await parsedZip.file('01-测试.md')?.async('string')) === '# Hello\n世界');
 }
 
 /* ------------------------------------------------------------------ */

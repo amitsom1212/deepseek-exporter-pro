@@ -10,10 +10,10 @@
  */
 
 import { h, icon, createPanel, toast, clear, getRoot, createIsolatedHost, removeHost } from './ui.js';
-import { getSettings, getSettingsSync, onSettingsChanged, normalizeRelPath } from '../core/settings.js';
+import { getSettings, getSettingsSync, onSettingsChanged, normalizeRelPath, loadExportAnchor, saveExportAnchor } from '../core/settings.js';
 import { SLOTS, SLOT_LABELS, ROLE, ROLE_LABELS, normalizeSlots } from '../core/model.js';
-import { FORMATS, runExport, formatNow, writeBatchIndex } from './exportRunner.js';
-import { buildMarkdown } from '../core/exporter.js';
+import { FORMATS, runExport, formatNow, writeBatchIndex, writeBatchFailures, downloadFilesAsZip, textToDataUrl } from './exportRunner.js';
+import { buildMarkdown, buildBatchIndex, buildFailureReport } from '../core/exporter.js';
 import { sendToBackground } from '../core/imagePipeline.js';
 import { categoryFolder, parseSubjects } from '../core/aiClassify.js';
 
@@ -64,6 +64,10 @@ export function createPanelController(opts = {}) {
     running: false,
     progress: null,
     log: [],
+    incrementalOnly: false,
+    lastAnchorMs: null,
+    zipMode: false,
+    failedIds: new Set(),
     /** 会话 id → { result, folder }（批量归类结果，用于列表展示与索引） */
     categories: new Map()
   };
@@ -822,15 +826,27 @@ export function createPanelController(opts = {}) {
   async function scanSessions() {
     if (bat.scanning) return;
     bat.scanning = true;
+    bat.error = '';
     renderBody();
     try {
-      const sessions = await adapter.listSessions({
+      bat.lastAnchorMs = await loadExportAnchor(adapter.id);
+      const boundary = bat.incrementalOnly && bat.lastAnchorMs ? bat.lastAnchorMs : null;
+      let sessions = await adapter.listSessions({
+        boundary,
         onProgress: n => {
           bat.scanHint = `已找到 ${n} 个会话…`;
           const el = panelEls && panelEls.body.querySelector('.dsx-load-hint');
           if (el) el.textContent = bat.scanHint;
         }
       });
+      if (boundary) {
+        sessions = sessions.filter(s => {
+          const raw = Number(s.updatedAt);
+          if (!Number.isFinite(raw) || raw <= 0) return true; // 拿不到时间保守保留
+          const ms = raw < 10000000000 ? raw * 1000 : raw;
+          return ms > boundary;
+        });
+      }
       bat.sessions = sessions;
       bat.selected = new Set(sessions.map(s => s.id));
       bat.scanned = true;
@@ -910,10 +926,47 @@ export function createPanelController(opts = {}) {
       class: 'dsx-input', type: 'search', placeholder: '搜索会话标题…', value: bat.filter,
       onInput: e => { bat.filter = e.target.value; renderBody(); }
     }));
-    sec.appendChild(h('div', { class: 'dsx-row', style: { marginTop: '8px' } },
+    sec.appendChild(h('div', { class: 'dsx-row', style: { marginTop: '8px', flexWrap: 'wrap', gap: '6px' } },
       h('button', { class: 'dsx-btn dsx-sm', text: '全选', onClick: () => { bat.sessions.forEach(s => bat.selected.add(s.id)); renderBody(); } }),
       h('button', { class: 'dsx-btn dsx-sm', text: '全不选', onClick: () => { bat.selected.clear(); renderBody(); } }),
       h('button', { class: 'dsx-btn dsx-sm', text: '仅选搜索结果', onClick: () => { filtered.forEach(s => bat.selected.add(s.id)); renderBody(); } }),
+      bat.failedIds.size > 0
+        ? h('button', {
+            class: 'dsx-btn dsx-sm',
+            text: `仅选失败项 (${bat.failedIds.size})`,
+            onClick: () => {
+              bat.selected = new Set(bat.sessions.filter(s => bat.failedIds.has(s.id)).map(s => s.id));
+              renderBody();
+            }
+          })
+        : null,
+      h('label', {
+        class: `dsx-chip dsx-mini${bat.incrementalOnly ? ' dsx-on' : ''}`,
+        title: bat.lastAnchorMs ? `上次导出：${formatNow(new Date(bat.lastAnchorMs))}` : '暂无历史锚点，首次将拉取全部',
+        onClick: e => {
+          e.preventDefault();
+          bat.incrementalOnly = !bat.incrementalOnly;
+          bat.scanned = false;
+          scanSessions();
+        }
+      },
+        h('span', { class: 'dsx-tick', html: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" width="10" height="10"><path d="M20 6L9 17l-5-5"/></svg>' }),
+        h('span', { text: '仅新增/更新' })
+      ),
+      !settings.useDirectoryHandle
+        ? h('label', {
+            class: `dsx-chip dsx-mini${bat.zipMode ? ' dsx-on' : ''}`,
+            title: '未授权本地文件夹时，打包为单个 ZIP 下载',
+            onClick: e => {
+              e.preventDefault();
+              bat.zipMode = !bat.zipMode;
+              renderBody();
+            }
+          },
+            h('span', { class: 'dsx-tick', html: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" width="10" height="10"><path d="M20 6L9 17l-5-5"/></svg>' }),
+            h('span', { text: '打包 ZIP' })
+          )
+        : null,
       h('button', { class: 'dsx-iconbtn', title: '重新扫描', onClick: () => { bat.scanned = false; scanSessions(); } }, icon('refresh', 14))
     ));
 
@@ -1018,9 +1071,14 @@ export function createPanelController(opts = {}) {
     bat.running = true;
     bat.cancel = false;
     bat.log = [];
+    bat.failedIds = new Set();
     renderBody();
 
+    const runAt = Date.now();
+    const useZip = !settings.useDirectoryHandle && bat.zipMode;
+    const zipCollector = [];
     const entries = [];
+    const failures = [];
     let okCount = 0;
     let failCount = 0;
 
@@ -1043,6 +1101,8 @@ export function createPanelController(opts = {}) {
         if (!turns.length) {
           logLine(`  ↳ 没有读到消息，跳过`, 'err');
           failCount++;
+          bat.failedIds.add(s.id);
+          failures.push({ id: s.id, title: s.title, error: '没有读到消息' });
           continue;
         }
 
@@ -1073,10 +1133,12 @@ export function createPanelController(opts = {}) {
           batchIndex: i,
           category,
           keepSubfolder: aiCfg.enabled && category ? aiCfg.keepSessionSubfolder !== false : undefined,
+          collectOnly: useZip,
           onLog: (m, k) => logLine(`  ↳ ${m}`, k)
         });
         if (result.ok) {
           okCount++;
+          if (useZip && result.files) zipCollector.push(...result.files);
           entries.push({
             title: s.title,
             messageCount: turns.length,
@@ -1086,24 +1148,63 @@ export function createPanelController(opts = {}) {
           logLine(`  ↳ 完成：${result.files.length} 个文件`, 'ok');
         } else {
           failCount++;
-          logLine(`  ↳ 失败：${(result.warnings || []).join('；')}`, 'err');
+          bat.failedIds.add(s.id);
+          const errMsg = (result.warnings || []).join('；') || '导出失败';
+          failures.push({ id: s.id, title: s.title, error: errMsg });
+          logLine(`  ↳ 失败：${errMsg}`, 'err');
         }
       } catch (e) {
         failCount++;
+        bat.failedIds.add(s.id);
+        failures.push({ id: s.id, title: s.title, error: e.message });
         logLine(`  ↳ 异常：${e.message}`, 'err');
       }
       renderBody();
       await sleep(300);
     }
 
-    // 索引文件
-    if (settings.batchIndex && entries.length) {
-      try {
-        const p = await writeBatchIndex(entries, settings, (m, k) => logLine(m, k));
-        logLine(p ? `已生成索引文件：${p}` : '索引文件未生成', p ? 'ok' : 'err');
-      } catch (e) {
-        logLine(`索引生成失败：${e.message}`, 'err');
+    if (useZip) {
+      if (settings.batchIndex && entries.length) {
+        const idxMd = buildBatchIndex(entries, {
+          title: '批量导出索引',
+          time: formatNow(),
+          formats: (settings.batchFormats || ['md']).join(' / ')
+        });
+        zipCollector.push({ path: '00-索引.md', dataUrl: textToDataUrl(idxMd, 'text/markdown') });
       }
+      if (failures.length) {
+        const failMd = buildFailureReport(failures, { site: adapter.siteLabel || adapter.label, time: formatNow() });
+        zipCollector.push({ path: '_export-failures.md', dataUrl: textToDataUrl(failMd, 'text/markdown') });
+      }
+      if (zipCollector.length) {
+        const zipRes = downloadFilesAsZip(zipCollector);
+        logLine(`已打包 ZIP 下载：${zipRes.filename}（${zipRes.count} 个文件）`, 'ok');
+      }
+    } else {
+      // 索引文件
+      if (settings.batchIndex && entries.length) {
+        try {
+          const p = await writeBatchIndex(entries, settings, (m, k) => logLine(m, k));
+          logLine(p ? `已生成索引文件：${p}` : '索引文件未生成', p ? 'ok' : 'err');
+        } catch (e) {
+          logLine(`索引生成失败：${e.message}`, 'err');
+        }
+      }
+      // 失败清单
+      if (failures.length) {
+        try {
+          const fp = await writeBatchFailures(failures, { site: adapter.siteLabel || adapter.label }, settings, (m, k) => logLine(m, k));
+          if (fp) logLine(`已生成失败清单：${fp}`, 'err');
+        } catch (e) {
+          logLine(`失败清单生成失败：${e.message}`, 'err');
+        }
+      }
+    }
+
+    // 仅全部成功且未中途取消时推进增量锚点
+    if (failCount === 0 && !bat.cancel && okCount > 0) {
+      await saveExportAnchor(adapter.id, runAt);
+      bat.lastAnchorMs = runAt;
     }
 
     bat.running = false;

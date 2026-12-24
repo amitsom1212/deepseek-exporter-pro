@@ -46,6 +46,11 @@ const DEEPSEEK_DOM = `<div class="ds-scroll-area"><div class="ds-virtual-list__i
   </div>
 </div></div>`;
 
+const GEMINI_DOM = `<infinite-scroller class="chat-history"><div class="conversation-container">
+  <user-query><div class="query-text">你好 Gemini</div></user-query>
+  <model-response><message-content><div class="markdown"><p>你好！有什么我可以帮你的？</p></div></message-content></model-response>
+</div></infinite-scroller>`;
+
 const SCENARIOS = {
   // DSH 已渲染侧边栏，但聊天区还没出来（SPA 首屏真实状态）
   dsh: { url: 'http://127.0.0.1:3080/', body: DSH_SIDEBAR, expectAdapter: 'dsh' },
@@ -58,7 +63,11 @@ const SCENARIOS = {
   // DeepSeek 对话页
   deepseek: { url: 'https://chat.deepseek.com/a/chat/s/abc-123', body: DEEPSEEK_DOM, expectAdapter: 'deepseek' },
   // DeepSeek 新会话页（无消息）：按域名就该认出来，好让用户看到按钮
-  'deepseek-empty': { url: 'https://chat.deepseek.com/', body: '<div id="root"></div>', expectAdapter: 'deepseek' }
+  'deepseek-empty': { url: 'https://chat.deepseek.com/', body: '<div id="root"></div>', expectAdapter: 'deepseek' },
+  // Gemini 对话页
+  gemini: { url: 'https://gemini.google.com/app/abc123def', body: GEMINI_DOM, expectAdapter: 'gemini' },
+  // Gemini 新会话页（无消息）
+  'gemini-empty': { url: 'https://gemini.google.com/app', body: '<div id="root"></div>', expectAdapter: 'gemini' }
 };
 
 const S = SCENARIOS[scenario];
@@ -149,7 +158,7 @@ function askAsync(message, timeout = 3000) {
 
 section('适配器匹配');
 {
-  const { resolveAdapter, dshAdapter, deepseekAdapter } = await import('../src/adapters/index.js');
+  const { resolveAdapter, dshAdapter, deepseekAdapter, geminiAdapter } = await import('../src/adapters/index.js');
   const found = resolveAdapter(w.location);
   check(`识别结果符合预期（${S.expectAdapter || '无'}）`,
     (found && found.id) === S.expectAdapter, `实际 ${found && found.id}`);
@@ -164,6 +173,9 @@ section('适配器匹配');
   }
   if (scenario.startsWith('deepseek')) {
     check('DeepSeek 按域名识别', deepseekAdapter.match(w.location) === true);
+  }
+  if (scenario.startsWith('gemini')) {
+    check('Gemini 按域名识别', geminiAdapter.match(w.location) === true);
   }
   if (scenario === 'none') {
     check('无关站点不匹配任何适配器', found === null);

@@ -374,6 +374,128 @@ async function testDshDom() {
     JSON.stringify(sessions.map(s => s.title)));
 }
 
+/* ---------------- DSH 0.3.x 分组与 compact 思考块回归测试 ---------------- */
+const DSH_V3_HTML = `<!DOCTYPE html><html><head><title>DSH</title></head><body>
+<div data-conversation-scroll>
+  <div class="EvIC1a_root">
+    <div class="EvIC1a_column" data-chat-flow="">
+      <div data-slot="conversation.chat.flow">
+      <div class="EvIC1a_flowItem" data-chat-flow-key="u1" data-chat-node-key="u1" data-chat-flow-kind="user" data-chat-turn="1">
+        <div class="Sixlwa_userRow"><div class="Sixlwa_bubble">什么是二分查找？</div></div>
+      </div>
+
+      <!-- 步骤组包裹的 reasoning 片段 -->
+      <div data-chat-group-key="g1" data-chat-flow-key="g1" data-step-process>
+        <button type="button" aria-expanded="false" data-process-activity="thinking">思考过程</button>
+        <div data-step-process-body>
+          <div data-step-process-content data-chat-flow="">
+            <div class="EvIC1a_flowItem" data-chat-flow-key="[&quot;a1&quot;,&quot;reasoning&quot;]" data-chat-node-key="a1" data-chat-group-part="reasoning" data-chat-flow-kind="assistant-step" data-chat-turn="1">
+              <div class="hWmORq_root">
+                <div class="hWmORq_body">
+                  <div class="hWmORq_reasoning">
+                    <div class="lcKema_root" data-variant="think" data-state="ok" data-expanded="true">
+                      <div class="lcKema_root_row" data-disclosure-row role="button" tabindex="0" aria-expanded="true">
+                        <span class="lcKema_title">思考</span>
+                      </div>
+                      <div class="lcKema_thinkBody">
+                        <div class="_markdown_abc12 _compact_abc12" data-markdown-variant="compact">
+                          <p>THINK_ONLY_SPLIT：先确认数组有序，再说明折半区间收缩。</p>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 对应的 response 片段 -->
+      <div class="EvIC1a_flowItem" data-chat-flow-key="a1" data-chat-node-key="a1" data-chat-group-part="response" data-chat-flow-kind="assistant-step" data-chat-turn="1">
+        <div class="hWmORq_root">
+          <div class="hWmORq_body">
+            <div class="_markdown_abc12">
+              <p>二分查找是在有序数组中每次将搜索区间减半的算法，时间复杂度 $O(\\log n)$。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 未拆分且已展开的旧/混合结构：思考块内同样带 _markdown_ + data-markdown-variant="compact" -->
+      <div class="EvIC1a_flowItem" data-chat-flow-key="a2" data-chat-node-key="a2" data-chat-flow-kind="assistant-step" data-chat-turn="2">
+        <div class="hWmORq_root">
+          <div class="hWmORq_body">
+            <div class="hWmORq_reasoning" data-turn-process-inline>
+              <div class="lcKema_root" data-variant="think" data-state="ok" data-expanded="true">
+                <div class="lcKema_thinkBody">
+                  <div class="_markdown_abc12 _compact_abc12" data-markdown-variant="compact">
+                    <p>THINK_ONLY_INLINE：内部草稿推理，绝不能混进回答。</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="_markdown_abc12">
+              <p>正式回答：这里只应该出现回答正文。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 兜底路径：没有正文 markdown 容器，只有思考块 -->
+      <div class="EvIC1a_flowItem" data-chat-flow-key="a3" data-chat-node-key="a3" data-chat-flow-kind="assistant-step" data-chat-turn="3">
+        <div class="hWmORq_root">
+          <div class="hWmORq_body">
+            <div class="lcKema_root" data-variant="think" data-state="ok">
+              <div class="lcKema_root_row" data-disclosure-row aria-expanded="false">
+                <span class="lcKema_summaryText">THINK_ONLY_FALLBACK：折叠态思考摘要</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      </div>
+    </div>
+  </div>
+</div>
+<textarea class="composer"></textarea>
+</body></html>`;
+
+async function testDshV3Dom() {
+  section('DSH 0.3.x DOM 回归（group-part 拆分 / compact 思考块 / 兜底剥离）');
+  const dom = setupDom(DSH_V3_HTML, 'http://127.0.0.1:3080/');
+  setupChromeStub();
+  let groupExpanded = false;
+  const gBtn = dom.window.document.querySelector('[data-step-process] button[aria-expanded="false"]');
+  gBtn.addEventListener('click', () => {
+    gBtn.setAttribute('aria-expanded', 'true');
+    groupExpanded = true;
+  });
+
+  const { dshAdapter } = await import('../src/adapters/dsh.js');
+  const turns = await dshAdapter.collectTurns({});
+
+  check('折叠的步骤组被先展开', groupExpanded === true);
+  check('抽到 4 条消息（1 用户 + 3 AI，a1 的 reasoning/response 已合并）',
+    turns.length === 4, `实际 ${turns.length}: ${turns.map(t => t.role).join(',')}`);
+  if (turns.length < 4) return;
+
+  const a1 = turns[1];
+  const a2 = turns[2];
+  const a3 = turns[3];
+
+  check('拆分场景：思考内容进入 thinking', a1.thinking.includes('THINK_ONLY_SPLIT'), JSON.stringify(a1.thinking));
+  check('拆分场景：思考内容未混入 answer', !a1.answer.includes('THINK_ONLY_SPLIT'), JSON.stringify(a1.answer));
+  check('拆分场景：正文正确进入 answer', a1.answer.includes('二分查找是在有序数组中'), JSON.stringify(a1.answer));
+
+  check('混合展开场景：compact 思考进入 thinking', a2.thinking.includes('THINK_ONLY_INLINE'), JSON.stringify(a2.thinking));
+  check('混合展开场景：compact 思考未混入 answer', !a2.answer.includes('THINK_ONLY_INLINE'), JSON.stringify(a2.answer));
+  check('混合展开场景：正式回答保留在 answer', a2.answer.includes('正式回答：这里只应该出现回答正文'), JSON.stringify(a2.answer));
+
+  check('兜底场景：折叠思考未混入 answer', !a3.answer.includes('THINK_ONLY_FALLBACK'), JSON.stringify(a3.answer));
+  check('兜底场景：思考摘要仍归入 thinking', a3.thinking.includes('THINK_ONLY_FALLBACK'), JSON.stringify(a3.thinking));
+}
+
 async function testDeepSeekApi() {
   section('DeepSeek 接口路径（分支还原 / 合并 / 附件）');
   setupDom('<!DOCTYPE html><html><body></body></html>', 'https://chat.deepseek.com/a/chat/s/sess-1');
@@ -1002,6 +1124,78 @@ async function testInlineImageExport() {
 
 /* ------------------------------------------------------------------ */
 
+async function testGeminiDom() {
+  section('Gemini DOM 抽取（仿真站点契约）');
+  const html = `<!DOCTYPE html><html><head><title>傅里叶变换推导 - Gemini</title></head><body>
+    <conversations-list>
+      <a href="/app/gm001" aria-current="page">傅里叶变换推导</a>
+      <a href="/app/gm002">Python 异步爬虫</a>
+    </conversations-list>
+    <infinite-scroller class="chat-history">
+      <div class="conversation-container">
+        <user-query>
+          <div class="query-text">请推导傅里叶变换并附上代码</div>
+          <img src="https://lh3.googleusercontent.com/a/user-avatar.png" width="32" height="32" alt="avatar">
+          <img src="https://lh3.googleusercontent.com/gg/uploaded-q1.png" width="400" height="300" alt="题图">
+        </user-query>
+        <model-response>
+          <model-thoughts>
+            <button data-test-id="thoughts-header-button" aria-expanded="false">显示思路</button>
+            <div class="thoughts-content"></div>
+          </model-thoughts>
+          <message-content>
+            <div class="markdown">
+              <p>核心公式为 <span class="math-inline" data-math="F(\\omega)=\\int_{-\\infty}^{\\infty}f(t)e^{-i\\omega t}dt">rendered</span>。</p>
+              <div class="math-block" data-math="\\mathcal{F}\\{f'\\}(s) = s F(s) - f(0)">rendered</div>
+              <code-block>
+                <div class="code-block-decoration"><span>python</span><button>复制</button></div>
+                <pre><code>import numpy as np
+print(np.fft.fft([1, 2, 3]))</code></pre>
+              </code-block>
+              <img src="https://lh3.googleusercontent.com/gg/generated-fig.png" width="512" height="512" alt="频谱图">
+            </div>
+          </message-content>
+        </model-response>
+      </div>
+    </infinite-scroller>
+  </body></html>`;
+
+  setupDom(html, 'https://gemini.google.com/app/gm001');
+  setupChromeStub();
+
+  // 模拟点击「显示思路」按钮后才懒渲染出思考正文
+  const toggleBtn = document.querySelector('[data-test-id="thoughts-header-button"]');
+  toggleBtn.addEventListener('click', () => {
+    toggleBtn.setAttribute('aria-expanded', 'true');
+    const body = document.querySelector('model-thoughts .thoughts-content');
+    body.innerHTML = '<p>先从傅里叶级数取极限 $T \\to \\infty$ 开始推导。</p>';
+  });
+
+  const { resolveAdapter } = await import('../src/adapters/index.js');
+  const adapter = resolveAdapter(window.location);
+  check('匹配到 gemini 适配器', adapter && adapter.id === 'gemini', adapter && adapter.id);
+  check('解析出当前会话 id', adapter.getSessionId() === 'gm001', adapter.getSessionId());
+  check('清洗后标题正确', adapter.getTitle() === '傅里叶变换推导', adapter.getTitle());
+
+  const turns = await adapter.collectTurns();
+  check('抽到 2 条消息（user-query + model-response）', turns.length === 2, `实际 ${turns.length}`);
+  check('第 1 条判为用户', turns[0].role === 'user');
+  check('第 2 条判为 AI', turns[1].role === 'assistant');
+  check('用户提问正文正确', turns[0].question.includes('推导傅里叶变换'));
+  check('用户图片排除头像只保留题图', turns[0].images.length === 1 && turns[0].images[0].src.includes('uploaded-q1.png'),
+    JSON.stringify(turns[0].images.map(x => x.src)));
+  check('展开后拿到 Gemini 思考过程', turns[1].thinking.includes('傅里叶级数'), turns[1].thinking);
+  check('行内 data-math 公式还原为 LaTeX', turns[1].answer.includes('$F(\\omega)=\\int_{-\\infty}^{\\infty}f(t)e^{-i\\omega t}dt$'), turns[1].answer);
+  check('块级 math-block 公式还原为 $$', turns[1].answer.includes('$$') && turns[1].answer.includes('\\mathcal{F}\\{f\'\\}(s)'), turns[1].answer);
+  check('code-block 提取出 python 语言标记', turns[1].answer.includes('```python\nimport numpy as np'), turns[1].answer);
+  check('回答未混入思考内容', !turns[1].answer.includes('傅里叶级数'));
+  check('AI 图片采集到生成图', turns[1].images.length === 1 && turns[1].images[0].src.includes('generated-fig.png'));
+
+  const sessions = await adapter.listSessions();
+  check('侧边栏扫描到 2 个 Gemini 会话', sessions.length === 2, `实际 ${sessions.length}`);
+  check('标记了当前活动会话', sessions.some(s => s.id === 'gm001' && s.active));
+}
+
 (async function main() {
   console.log('DSX 集成测试（jsdom 仿真站点）');
   try {
@@ -1013,10 +1207,18 @@ async function testInlineImageExport() {
   }
   try {
     await testDshDom();
+    await testDshV3Dom();
   } catch (e) {
     fail++;
     failures.push(`DSH DOM 测试抛异常：${e.message}`);
     console.error('  ✗ DSH DOM 测试异常：', e);
+  }
+  try {
+    await testGeminiDom();
+  } catch (e) {
+    fail++;
+    failures.push(`Gemini DOM 测试抛异常：${e.message}`);
+    console.error('  ✗ Gemini DOM 测试异常：', e);
   }
   try {
     await testDeepSeekApi();

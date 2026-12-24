@@ -11,10 +11,11 @@
  */
 
 import { getSettings, normalizeRelPath } from '../core/settings.js';
-import { buildMarkdown, buildPlainText, buildJson, planImageFiles, buildBatchIndex, extractMarkdownImageUrls } from '../core/exporter.js';
+import { buildMarkdown, buildPlainText, buildJson, planImageFiles, buildBatchIndex, buildFailureReport, extractMarkdownImageUrls } from '../core/exporter.js';
 import { prepareImages, sendToBackground } from '../core/imagePipeline.js';
 import { mdToDocxBase64, imageSizeFromBytes, DOCX_MIME } from '../core/md2docx.js';
 import { normalizeSlots, SLOTS, ROLE } from '../core/model.js';
+import { makeZipBlob } from '../core/zip.js';
 import {
   safeName, safePath, conversationBasename, stamp, buildSubfolder, dedupe, joinPath
 } from '../core/filename.js';
@@ -298,6 +299,15 @@ export async function runExport(req) {
   }
 
   /* ---------- 4. 落盘 ---------- */
+  if (req.collectOnly) {
+    return {
+      ok: true,
+      files: files.map(f => ({ path: f.path, dataUrl: f.dataUrl, kind: f.kind, bytes: f.bytes })),
+      warnings: warningsOut,
+      baseFolder: '',
+      usedDirHandle: false
+    };
+  }
   progress(allImages.length + 3, allImages.length + 3, '写入文件');
   const saved = await persistFiles(files, settings, mode, log, warningsOut);
 
@@ -462,4 +472,42 @@ export async function writeBatchIndex(entries, settings, log) {
   // 返回真实落盘路径，便于日志与界面显示
   const final = (saved.files && saved.files[0] && saved.files[0].path) || name;
   return final;
+}
+
+/** 批量导出失败清单落盘 */
+export async function writeBatchFailures(failures, meta, settings, log) {
+  if (!failures || !failures.length) return null;
+  const md = buildFailureReport(failures, {
+    site: meta?.site || '',
+    time: formatNow()
+  });
+  const name = `_export-failures_${stamp()}.md`;
+  const file = { path: name, dataUrl: textToDataUrl(md, 'text/markdown'), kind: 'md', bytes: md.length };
+  const saved = await persistFiles([file], settings, 'batch', log || (() => {}), []);
+  if (!saved.ok) return null;
+  return (saved.files && saved.files[0] && saved.files[0].path) || name;
+}
+
+/** 把 collectOnly 收集到的 dataUrl 文件列表打包成单个 ZIP 并触发下载 */
+export function downloadFilesAsZip(files, filename = `deepseek-batch_${stamp()}.zip`) {
+  const entries = (files || []).map(f => {
+    const raw = String(f.dataUrl || '');
+    const comma = raw.indexOf(',');
+    const b64 = comma >= 0 ? raw.slice(comma + 1) : '';
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return { name: f.path, content: bytes };
+  });
+  const blob = makeZipBlob(entries);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  return { filename, count: entries.length, bytes: blob.size };
 }

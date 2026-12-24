@@ -663,6 +663,7 @@ let lastDiag = '';
 const SUPPORTED_TAB_PATTERNS = [
   /^https?:\/\/chat\.deepseek\.com\//i,
   /^https?:\/\/[^/]*\.deepseek\.com\//i,
+  /^https?:\/\/gemini\.google\.com\//i,
   /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?\//i
 ];
 
@@ -693,7 +694,7 @@ async function refreshDiagTabs() {
   if (tabs.length === 0) {
     const opt = document.createElement('option');
     opt.value = '';
-    opt.textContent = '（没找到 DeepSeek / DSH 页面，请先打开一个）';
+    opt.textContent = '（没找到 DeepSeek / Gemini / DSH 页面，请先打开一个）';
     sel.appendChild(opt);
     return tabs;
   }
@@ -755,7 +756,7 @@ async function runDiagnose() {
       if (sel) sel.value = String(tabId);
     }
     if (!tab || !tabId) {
-      throw new Error('没有找到 DeepSeek / DSH 页面。请先打开 chat.deepseek.com 的对话页或 DSH 界面（127.0.0.1:3080），回到本页点「刷新列表」后重试。');
+      throw new Error('没有找到 DeepSeek / Gemini / DSH 页面。请先打开 chat.deepseek.com、gemini.google.com 的对话页或 DSH 界面（127.0.0.1:3080），回到本页点「刷新列表」后重试。');
     }
 
     const { injected } = await ensureContentScriptInTab(tabId);

@@ -192,3 +192,31 @@ export function normalizeRelPath(input) {
   p = p.split('/').filter(Boolean).map(seg => seg.replace(/[. ]+$/, '')).filter(Boolean).join('/');
   return p;
 }
+
+const ANCHOR_PREFIX = 'dsx_export_anchor_';
+
+/** 读取某站点的增量导出时间锚点（毫秒时间戳，未记录返回 null） */
+export async function loadExportAnchor(siteId) {
+  if (!siteId) return null;
+  try {
+    const k = ANCHOR_PREFIX + siteId;
+    const raw = await chrome.storage.local.get(k);
+    const n = Number(raw && raw[k]);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/** 保存某站点的增量导出时间锚点（毫秒时间戳） */
+export async function saveExportAnchor(siteId, ms) {
+  if (!siteId) return false;
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return false;
+  try {
+    await chrome.storage.local.set({ [ANCHOR_PREFIX + siteId]: n });
+    return true;
+  } catch (e) {
+    return false;
+  }
+}

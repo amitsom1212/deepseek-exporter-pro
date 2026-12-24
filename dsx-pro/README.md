@@ -32,7 +32,26 @@
 
 ## 一·五、更新记录
 
-### v1.1.4（当前）
+### v1.2.1（当前）
+
+**修复：DSH 0.3.x 对话导出将思考内容误当回答、以及漏抓外层提问与回答**
+
+- **兼容 `[data-slot="conversation.chat.flow"]` 包裹层**：移除 `dshSelectors.item` 中的 `[data-chat-flow] >` 直接子代限制，与 DSH 自身 `use-chat-viewport.ts` 保持一致，避免只命中步骤组里的思考块而漏掉外层 `user` / `assistant-step[response]`。
+- **严格隔离思考块与正文**：新增 `THINKING_SCOPE_SELECTOR` 排除 `[data-variant="think"]`、`[class*="_thinkBody"]`、`[data-turn-process-inline]`、`[data-chat-group-part="reasoning"]` 和 `[data-markdown-variant="compact"]`；兜底分支先克隆并剥离思考子树再转 Markdown。
+- **支持步骤组展开与同节点合并**：`expandAllCollapsed()` 先展开外层 `[data-step-process]` 步骤组再展开 `[data-disclosure-row]`；同一 `data-chat-node-key` 的 `reasoning` + `response` 自动合并回同一条 AI 消息。
+- **回归测试**：在 `tools/domtest.mjs` 新增 `testDshV3Dom()` 用例覆盖上述结构。
+
+### v1.2.0
+
+**新增：DeepSeek 引用来源保留、增量批量导出、失败清单与 ZIP 打包兜底**
+
+- **DeepSeek 搜索引用解析（`ReferenceCollector`）**：解析 `SEARCH` / `TOOL_SEARCH` 与工具 `references`，按 URL 规范化（去除追踪参数、`#hash`、末尾斜杠）全局去重并重编号为 `[1] [2]...`，消除正文 `[citation:N]` / `[reference:N]` 残留并在文末输出标准 `### References` 列表（Markdown 与 Word 均可点击）。
+- **增量批量导出**：批量面板新增「仅新增/更新」开关，按站点持久化上次全部成功导出的时间锚点，翻页拉取时触达锚点立即提前终止，避免重复拉取历史会话。
+- **失败容错与清单**：批量导出失败项不再只留在日志里，会自动汇总输出 `_export-failures_*.md` 并支持面板内「仅选失败项」一键重导；有失败时不推进增量锚点。
+- **零依赖 ZIP 打包兜底**：未授权本地真实文件夹时，批量面板支持勾选「打包 ZIP」，单次下载整个压缩包。
+- **Gemini 细节优化**：剥除回答末尾的 `<ElicitationsGroup>` 追问建议卡。
+
+### v1.1.4
 
 **修复：Word 里公式全部变成普通文本（反斜杠定界符 `\(...\)` / `\[...\]` 丢失）**
 

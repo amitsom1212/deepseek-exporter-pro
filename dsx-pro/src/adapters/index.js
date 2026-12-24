@@ -11,8 +11,9 @@
 
 import { deepseekAdapter } from './deepseek.js';
 import { dshAdapter } from './dsh.js';
+import { geminiAdapter } from './gemini.js';
 
-export const ADAPTERS = [deepseekAdapter, dshAdapter];
+export const ADAPTERS = [deepseekAdapter, geminiAdapter, dshAdapter];
 
 /**
  * 找出当前页面适用的适配器。
@@ -29,4 +30,4 @@ export function resolveAdapter(loc = location) {
   return null;
 }
 
-export { deepseekAdapter, dshAdapter };
+export { deepseekAdapter, dshAdapter, geminiAdapter };

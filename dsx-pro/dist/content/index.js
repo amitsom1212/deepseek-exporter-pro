@@ -2467,24 +2467,27 @@
     if (script2 && script2.textContent.trim()) {
       return { tex: script2.textContent.trim(), source: "mathjax-script" };
     }
-    const latexAttr = el.getAttribute?.("data-latex") || el.getAttribute?.("data-tex");
+    const latexAttr = el.getAttribute?.("data-latex") || el.getAttribute?.("data-tex") || el.getAttribute?.("data-math");
     if (latexAttr && latexAttr.trim()) return { tex: latexAttr.trim(), source: "attr" };
     const text2 = (el.textContent || "").trim();
     return text2 ? { tex: text2, source: "text" } : null;
   }
   function isDisplayMath(el) {
     if (el.classList?.contains("katex-display")) return true;
+    if (el.classList?.contains("math-block")) return true;
     if (el.classList?.contains("display")) return true;
-    if (el.closest?.('.katex-display, mjx-container[display="true"]')) return true;
+    if (el.closest?.('.katex-display, .math-block, mjx-container[display="true"]')) return true;
     const style = el.getAttribute?.("style") || "";
     return /display\s*:\s*block/.test(style);
   }
   function detectCodeLanguage(el) {
     const banner = el.querySelector?.(
-      '[data-code-block-banner], [class*="code-block-banner"], [class*="codeblock-banner"], [class*="code-banner"]'
+      '[data-code-block-banner], [class*="code-block-banner"], [class*="codeblock-banner"], [class*="code-banner"], [class*="code-block-decoration"]'
     );
     if (banner) {
-      const first = (banner.textContent || "").split("\n")[0].trim();
+      const clone = banner.cloneNode(true);
+      clone.querySelectorAll?.('button, svg, [role="button"]').forEach((n) => n.remove());
+      const first = (clone.textContent || "").trim().split("\n")[0].trim();
       if (first && first.length < 20 && /^[\w+#.-]+$/.test(first)) return first;
     }
     const scope = [el, el.querySelector?.("code"), el.querySelector?.("pre")].filter(Boolean);
@@ -2585,7 +2588,7 @@ $$
       const alt = el.getAttribute("alt") || "";
       return src ? `![${alt}](${src})` : "";
     }
-    if (/code-?block|hljs|highlight/.test(cls) && el.querySelector("pre, code")) {
+    if ((tag2 === "code-block" || /code-?block|hljs|highlight/.test(cls)) && el.querySelector("pre, code")) {
       const codeEl = el.querySelector("pre code") || el.querySelector("pre") || el.querySelector("code");
       const lang = detectCodeLanguage(el);
       const code = codeEl ? codeEl.textContent.replace(/\n$/, "") : "";
@@ -2766,6 +2769,8 @@ ${t.trim()}
       answer: init.answer || "",
       /** 该消息中出现的图片资源 */
       images: init.images || [],
+      /** 该消息关联的引用来源（num, title, url） */
+      references: init.references || [],
       /** 消息时间（若页面提供，ISO 字符串） */
       time: init.time || "",
       /** 用户在 UI 里对该条的单独选择；null 表示跟随全局 */
@@ -2995,6 +3000,138 @@ ${quoted}`;
     p = p.split("/").filter(Boolean).map((seg) => seg.replace(/[. ]+$/, "")).filter(Boolean).join("/");
     return p;
   }
+  var ANCHOR_PREFIX = "dsx_export_anchor_";
+  async function loadExportAnchor(siteId) {
+    if (!siteId) return null;
+    try {
+      const k = ANCHOR_PREFIX + siteId;
+      const raw = await chrome.storage.local.get(k);
+      const n = Number(raw && raw[k]);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    } catch (e) {
+      return null;
+    }
+  }
+  async function saveExportAnchor(siteId, ms) {
+    if (!siteId) return false;
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return false;
+    try {
+      await chrome.storage.local.set({ [ANCHOR_PREFIX + siteId]: n });
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // src/core/references.js
+  var TRACKING_PARAMS = [
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "spm",
+    "from",
+    "source",
+    "feature",
+    "ref",
+    "ref_src",
+    "fbclid",
+    "gclid",
+    "msclkid",
+    "ved",
+    "ei"
+  ];
+  function normalizeRefUrl(rawUrl) {
+    if (!rawUrl) return "";
+    const str = String(rawUrl).trim();
+    if (!str) return "";
+    try {
+      const u = new URL(str);
+      u.hash = "";
+      for (const p of TRACKING_PARAMS) {
+        u.searchParams.delete(p);
+      }
+      let res = u.toString();
+      if (res.endsWith("/") && !res.endsWith("://")) res = res.slice(0, -1);
+      return res;
+    } catch (e) {
+      return str.split("#")[0].trim().replace(/\/+$/, "");
+    }
+  }
+  function formatRefLine(num, title, url) {
+    const normUrl = normalizeRefUrl(url);
+    const cleanTitle = String(title || "").replace(/[\r\n]+/g, " ").replace(/\[/g, "\\[").replace(/\]/g, "\\]").trim();
+    const rawCleanTitle = String(title || "").replace(/[\r\n]+/g, " ").trim();
+    if (rawCleanTitle && rawCleanTitle !== normUrl && rawCleanTitle !== url) {
+      return normUrl ? `- [${num}] [${cleanTitle}](${normUrl})` : `- [${num}] ${rawCleanTitle}`;
+    }
+    if (normUrl) {
+      return `- [${num}] [${normUrl}](${normUrl})`;
+    }
+    return `- [${num}] ${rawCleanTitle || "unknown"}`;
+  }
+  var ReferenceCollector = class {
+    constructor() {
+      this.allRefs = [];
+      this.urlToNum = /* @__PURE__ */ new Map();
+      this.nextNum = 1;
+    }
+    /**
+     * 注册一条引用来源，返回分配的全局编号（1-based）。
+     * @param {string} title
+     * @param {string} rawUrl
+     * @returns {number}
+     */
+    add(title, rawUrl) {
+      const norm = normalizeRefUrl(rawUrl);
+      const cleanTitle = String(title || "").replace(/[\r\n]+/g, " ").trim();
+      if (norm && this.urlToNum.has(norm)) {
+        const num2 = this.urlToNum.get(norm);
+        const existing = this.allRefs.find((r) => r.num === num2);
+        if (existing && (!existing.title || existing.title === existing.url) && cleanTitle && cleanTitle !== norm) {
+          existing.title = cleanTitle;
+        }
+        return num2;
+      }
+      const num = this.nextNum++;
+      if (norm) {
+        this.urlToNum.set(norm, num);
+      }
+      this.allRefs.push({
+        num,
+        title: cleanTitle,
+        url: norm || (rawUrl ? String(rawUrl).trim() : "")
+      });
+      return num;
+    }
+    /** @returns {boolean} */
+    hasReferences() {
+      return this.allRefs.length > 0;
+    }
+    /** @returns {Array<{num:number, title:string, url:string}>} */
+    list() {
+      return this.allRefs.slice();
+    }
+    /**
+     * 渲染为标准 Markdown `### References` 段落数组。
+     * @returns {string[]}
+     */
+    renderLines() {
+      if (this.allRefs.length === 0) return [];
+      const lines = ["### References", ""];
+      for (const r of this.allRefs) {
+        lines.push(formatRefLine(r.num, r.title, r.url));
+      }
+      lines.push("");
+      return lines;
+    }
+    /** @returns {string} */
+    renderMarkdown() {
+      return this.renderLines().join("\n");
+    }
+  };
 
   // src/adapters/deepseek.api.js
   var BASE = "https://chat.deepseek.com";
@@ -3042,8 +3179,26 @@ ${quoted}`;
       clearTimeout(timer);
     }
   }
+  function normalizeTimestampMs(value) {
+    if (value === null || value === void 0 || value === "") return null;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return n < 1e10 ? n * 1e3 : n;
+  }
+  function isPagePastBoundary(items, boundaryMs) {
+    if (!boundaryMs || !Array.isArray(items) || items.length === 0) return false;
+    let hasValid = false;
+    for (const item of items) {
+      const t = normalizeTimestampMs(item?.updated_at ?? item?.updatedAt);
+      if (t === null) continue;
+      if (t > boundaryMs) return false;
+      hasValid = true;
+    }
+    return hasValid;
+  }
   async function fetchSessionList(opts = {}) {
     const maxPages = opts.maxPages || 200;
+    const boundaryMs = normalizeTimestampMs(opts.boundary);
     const out = [];
     const seen = /* @__PURE__ */ new Set();
     let url = "/api/v0/chat_session/fetch_page?lte_cursor.pinned=false";
@@ -3064,6 +3219,7 @@ ${quoted}`;
         added++;
       }
       if (opts.onPage) opts.onPage(out.length);
+      if (boundaryMs && isPagePastBoundary(items, boundaryMs)) break;
       if (!biz.has_more || items.length === 0 || added === 0) break;
       const last = items[items.length - 1];
       if (!last || !last.updated_at) break;
@@ -3118,6 +3274,7 @@ ${quoted}`;
   function classifyFragmentType(type) {
     const t = String(type == null ? "" : type).toUpperCase();
     if (!t) return "";
+    if (/^(?:SEARCH|TOOL_SEARCH|TOOL_OPEN|CITATION)$/.test(t)) return "search";
     if (/THINK|REASON/.test(t)) return "thinking";
     if (/REQUEST|QUESTION|PROMPT|USER|INPUT/.test(t)) return "question";
     if (/RESPONSE|ANSWER|REPLY|CONTENT|TEXT|OUTPUT|MESSAGE/.test(t)) return "answer";
@@ -3132,7 +3289,7 @@ ${quoted}`;
     );
     const frags = Array.isArray(msg.fragments) ? msg.fragments : Array.isArray(msg.content_fragments) ? msg.content_fragments : [];
     if (frags.length) {
-      const buckets = { question: [], thinking: [], answer: [], other: [] };
+      const buckets = { question: [], thinking: [], answer: [], search: [], other: [] };
       for (const f of frags) {
         if (f == null) continue;
         if (typeof f === "string") {
@@ -3140,10 +3297,11 @@ ${quoted}`;
           continue;
         }
         const type = f.type != null ? f.type : f.fragment_type != null ? f.fragment_type : f.kind;
-        const text2 = contentToText(f);
         parts.fragmentTypes.push(String(type == null ? "?" : type));
-        if (!text2) continue;
         const kind = classifyFragmentType(type);
+        if (kind === "search") continue;
+        const text2 = contentToText(f);
+        if (!text2) continue;
         buckets[kind || "other"].push(text2);
       }
       parts.question = buckets.question.join("\n\n");
@@ -3295,11 +3453,66 @@ ${quoted}`;
           if (t.answer) last.answer = [last.answer, t.answer].filter(Boolean).join("\n\n");
         }
         last.images = last.images.concat(t.images.filter((x) => !last.images.some((y) => y.src === x.src)));
+        if (Array.isArray(t.references) && t.references.length) {
+          const seenNum = new Set((last.references || []).map((r) => r.num));
+          last.references = (last.references || []).concat(t.references.filter((r) => !seenNum.has(r.num)));
+        }
         continue;
       }
       out.push(t);
     }
     return out;
+  }
+  function buildMessageCitationContext(msg, refCollector) {
+    const fragments = Array.isArray(msg?.fragments) ? msg.fragments : [];
+    const fragMap = new Map(fragments.filter((f) => f && f.id != null).map((f) => [f.id, f]));
+    const respFrag = fragments.find((f) => String(f?.type || "").toUpperCase() === "RESPONSE");
+    const refMap = /* @__PURE__ */ new Map();
+    const citeMap = /* @__PURE__ */ new Map();
+    const msgRefs = [];
+    const addRef = (url, title) => {
+      if (!url) return null;
+      const num = refCollector.add(title || "", url);
+      msgRefs.push({ num, title: title || "", url });
+      return num;
+    };
+    const references = respFrag?.references || msg?.references || [];
+    references.forEach((ref, idx) => {
+      const target = fragMap.get(ref?.id);
+      const u = target?.result?.url || ref?.url;
+      const t = target?.result?.title || ref?.title || "";
+      const num = addRef(u, t);
+      if (num) refMap.set(idx, num);
+    });
+    for (const frag of fragments) {
+      const t = String(frag?.type || "").toUpperCase();
+      if (t === "SEARCH" || t === "TOOL_SEARCH") {
+        for (const r of frag.results || []) {
+          if (r && r.cite_index !== void 0 && r.cite_index !== null && r.cite_index !== "" && r.url) {
+            const num = addRef(r.url, r.title || "");
+            if (num) citeMap.set(String(r.cite_index), num);
+          }
+        }
+      }
+    }
+    return { refMap, citeMap, msgRefs };
+  }
+  function replaceCitations(text2, { refMap, citeMap }) {
+    if (!text2) return "";
+    let out = String(text2);
+    if (refMap.size > 0 || /\[reference:\d+\]/.test(out)) {
+      out = out.replace(/\[reference:(\d+)\]/g, (_, nStr) => {
+        const num = refMap.get(parseInt(nStr, 10));
+        return num ? `[${num}]` : "";
+      });
+    }
+    if (citeMap.size > 0 || /\[citation:\d+\]/.test(out)) {
+      out = out.replace(/\[citation:(\d+)\]/g, (_, nStr) => {
+        const num = citeMap.get(nStr);
+        return num ? `[${num}]` : `[${nStr}]`;
+      });
+    }
+    return out.replace(/(\[\d+\])(?:\s*\1)+/g, "$1");
   }
   function apiToTurns(data) {
     const branch = currentBranch(data);
@@ -3315,6 +3528,7 @@ ${quoted}`;
       lastApiShape.firstMessageHasContent = !!(first && first.content);
     } catch (e) {
     }
+    const refCollector = new ReferenceCollector();
     for (const msg of branch) {
       const role = String(msg.role || "").toUpperCase() === "USER" ? ROLE.USER : ROLE.ASSISTANT;
       const turn = createTurn({
@@ -3328,9 +3542,11 @@ ${quoted}`;
         turn.question = parts.question || parts.answer;
         turn.images = collectImageAssetsFromMessage(msg, SLOTS.QUESTION);
       } else {
-        turn.thinking = parts.thinking;
-        turn.answer = parts.answer || parts.question;
+        const citeCtx = buildMessageCitationContext(msg, refCollector);
+        turn.thinking = replaceCitations(parts.thinking, citeCtx);
+        turn.answer = replaceCitations(parts.answer || parts.question, citeCtx);
         turn.images = collectImageAssetsFromMessage(msg, SLOTS.ANSWER);
+        turn.references = citeCtx.msgRefs;
       }
       raw.push(turn);
     }
@@ -3706,10 +3922,10 @@ ${quoted}`;
      * 枚举侧边栏会话。
      * 侧边栏可能是虚拟列表，因此边滚边收集，并对 id 去重。
      */
-    async listSessions({ onProgress } = {}) {
+    async listSessions({ onProgress, boundary } = {}) {
       if (await this.preferApi()) {
         try {
-          const list2 = await fetchSessionList({ onPage: onProgress });
+          const list2 = await fetchSessionList({ onPage: onProgress, boundary });
           if (list2.length) {
             this.lastSource = "api";
             console.debug(`[DSX] \u63A5\u53E3\u6A21\u5F0F\u83B7\u53D6\u4F1A\u8BDD\u5217\u8868\uFF1A${list2.length} \u4E2A`);
@@ -4087,11 +4303,15 @@ ${quoted}`;
       '[data-conversation-scroll] div[class*="_column"]',
       "[data-conversation-scroll]"
     ],
-    /** 单条流程条目 */
+    /**
+     * 单条流程条目（与 DSH 自身 use-chat-viewport.ts 保持一致）。
+     * 注意：不要用 `[data-chat-flow] > [data-chat-flow-key]`！
+     * 0.3.x 在 `[data-chat-flow]` 下多包了一层 `[data-slot="conversation.chat.flow"]`，
+     * 用直接子代 `>` 会漏掉所有外层 user / assistant-step[response]，只命中步骤组里的 reasoning。
+     */
     item: [
-      "[data-chat-flow] > [data-chat-flow-key]",
-      "[data-chat-flow-key]",
-      "[data-chat-flow-kind]"
+      '[data-chat-flow-key]:not([data-chat-group-key]):not([data-chat-flow-kind="turn-process"])',
+      '[data-chat-flow-kind]:not([data-chat-flow-kind="turn-process"])'
     ],
     /** 滚动容器 */
     scroll: [
@@ -4185,10 +4405,30 @@ ${quoted}`;
   function kindOf(el) {
     return el.getAttribute("data-chat-flow-kind") || "unknown";
   }
+  var THINKING_SCOPE_SELECTOR = [
+    '[data-variant="think"]',
+    '[class*="_thinkBody"]',
+    "[data-turn-process-inline]",
+    '[data-chat-group-part="reasoning"]',
+    '[data-markdown-variant="compact"]'
+  ].join(",");
+  function isInsideThinking(el) {
+    return !!(el && el.closest && el.closest(THINKING_SCOPE_SELECTOR));
+  }
   async function expandAllCollapsed(limit = 400) {
-    const rows = Array.from(document.querySelectorAll("[data-disclosure-row]")).filter((r) => r.getAttribute("aria-expanded") === "false");
     let clicked = 0;
-    for (const row of rows.slice(0, limit)) {
+    const groupBtns = Array.from(document.querySelectorAll('[data-step-process] button[aria-expanded="false"]'));
+    for (const btn of groupBtns.slice(0, limit)) {
+      try {
+        btn.click();
+        clicked++;
+        if (clicked % 8 === 0) await sleep2(60);
+      } catch (e) {
+      }
+    }
+    if (groupBtns.length > 0) await sleep2(200);
+    const rows = Array.from(document.querySelectorAll("[data-disclosure-row]")).filter((r) => r.getAttribute("aria-expanded") === "false");
+    for (const row of rows.slice(0, Math.max(0, limit - clicked))) {
       try {
         row.click();
         clicked++;
@@ -4276,15 +4516,18 @@ ${quoted}`;
     return out;
   }
   function extractAssistant(item) {
-    let answer = "";
-    const answerRoots = findAllFirstMatch(dshSelectors.markdown, item);
+    if (item.getAttribute("data-chat-group-part") === "reasoning") return "";
+    const answerRoots = findAllFirstMatch(dshSelectors.markdown, item).filter((root) => !isInsideThinking(root));
     if (answerRoots.length) {
-      answer = answerRoots.map((root) => domToMarkdown(root, { imagePlaceholder: () => "" })).filter(Boolean).join("\n\n");
-    } else {
-      const body = item.querySelector('[class*="_body"]') || item;
-      answer = domToMarkdown(body, { imagePlaceholder: () => "" });
+      return answerRoots.map((root) => domToMarkdown(root, { imagePlaceholder: () => "" })).filter(Boolean).join("\n\n");
     }
-    return answer;
+    const source = item.querySelector('[class*="_body"]') || item;
+    const clone = source.cloneNode(true);
+    if (clone.querySelectorAll) {
+      clone.querySelectorAll(`${THINKING_SCOPE_SELECTOR},[class*="_reasoning"]`).forEach((el) => el.remove());
+    }
+    if (!(clone.textContent || "").trim()) return "";
+    return domToMarkdown(clone, { imagePlaceholder: () => "" });
   }
   function extractThinking(item) {
     const thinks = findAllFirstMatch(dshSelectors.think, item);
@@ -4370,15 +4613,35 @@ ${quoted}`;
           continue;
         }
         if (KIND_ASSISTANT.includes(kind)) {
-          const turn = createTurn({ index: turns.length, role: ROLE.ASSISTANT, id: `dsh-a-${turns.length}` });
-          turn.answer = extractAssistant(item);
-          turn.thinking = extractThinking(item);
-          turn.images = collectImages2(item, SLOTS.ANSWER);
+          const groupPart = item.getAttribute("data-chat-group-part") || "";
+          const nodeKey = item.getAttribute("data-chat-node-key") || "";
+          const answer = groupPart === "reasoning" ? "" : extractAssistant(item);
+          const thinking = groupPart === "response" ? "" : extractThinking(item);
+          const images = collectImages2(item, SLOTS.ANSWER);
+          if (!answer && !thinking && !images.length) continue;
           if (pendingUser) {
             turns.push(pendingUser);
             pendingUser = null;
           }
-          if (turn.answer || turn.thinking || turn.images.length) turns.push(turn);
+          const prev = turns[turns.length - 1];
+          if (nodeKey && prev && prev.role === ROLE.ASSISTANT && prev._dshNodeKey === nodeKey) {
+            if (thinking) prev.thinking = prev.thinking ? `${prev.thinking}
+
+${thinking}` : thinking;
+            if (answer) prev.answer = prev.answer ? `${prev.answer}
+
+${answer}` : answer;
+            if (images.length) {
+              prev.images = prev.images.concat(images.filter((x) => !prev.images.some((y) => y.src === x.src)));
+            }
+            continue;
+          }
+          const turn = createTurn({ index: turns.length, role: ROLE.ASSISTANT, id: `dsh-a-${turns.length}` });
+          turn.answer = answer;
+          turn.thinking = thinking;
+          turn.images = images;
+          if (nodeKey) turn._dshNodeKey = nodeKey;
+          turns.push(turn);
           continue;
         }
         const extraImages = collectImages2(item, SLOTS.ANSWER);
@@ -4393,6 +4656,7 @@ ${quoted}`;
       turns.forEach((t, i) => {
         t.index = i;
         t.id = t.id || `dsh-${i}`;
+        delete t._dshNodeKey;
       });
       return turns;
     },
@@ -4573,8 +4837,549 @@ ${quoted}`;
     return null;
   }
 
+  // src/adapters/gemini.selectors.js
+  var gm = {
+    /* ---------------- 消息流 ---------------- */
+    /** 每条消息（优先直接匹配 user-query 与 model-response，自带明确角色） */
+    messageContainer: [
+      "user-query, model-response",
+      ".conversation-container > user-query, .conversation-container > model-response",
+      "[data-message-id]",
+      ".conversation-container"
+    ],
+    userQuery: [
+      "user-query",
+      ".user-query-container",
+      '[data-test-id="user-query"]'
+    ],
+    userText: [
+      ".query-text",
+      ".query-text-line",
+      "user-query-content",
+      '[data-test-id="query-text"]'
+    ],
+    modelResponse: [
+      "model-response",
+      ".model-response-container",
+      '[data-test-id="model-response"]'
+    ],
+    /* ---------------- 思考过程与回答正文 ---------------- */
+    thinkContent: [
+      "model-thoughts",
+      '[data-test-id="thoughts-container"]',
+      ".thoughts-wrapper",
+      ".thought-process",
+      "mat-expansion-panel.thoughts-container"
+    ],
+    thinkBody: [
+      "model-thoughts .thoughts-content",
+      "model-thoughts .markdown",
+      "model-thoughts .mat-expansion-panel-body",
+      '[data-test-id="thoughts-content"]',
+      ".thoughts-content"
+    ],
+    thinkToggle: [
+      'model-thoughts button[data-test-id="thoughts-header-button"]',
+      "model-thoughts .thoughts-header button",
+      "model-thoughts mat-expansion-panel-header",
+      "model-thoughts button",
+      '[data-test-id="thoughts-container"] button'
+    ],
+    answerBody: [
+      "message-content .markdown",
+      "message-content",
+      ".model-response-text .markdown",
+      ".model-response-text",
+      ".markdown"
+    ],
+    /* ---------------- 滚动容器 ---------------- */
+    scrollArea: [
+      "infinite-scroller.chat-history",
+      "infinite-scroller",
+      ".chat-history-scroll-container",
+      '[data-test-id="chat-history-container"]'
+    ],
+    /* ---------------- 输入区（插入插件 UI 的锚点） ---------------- */
+    composerAnchor: [
+      ".input-area-container",
+      "input-container",
+      ".text-input-field",
+      "rich-textarea"
+    ],
+    /* ---------------- 生成状态 ---------------- */
+    stopButton: [
+      'button[aria-label*="Stop" i]',
+      'button[aria-label*="\u505C\u6B62"]',
+      ".send-button.stop",
+      'button:has(mat-icon[data-mat-icon-name="stop"])',
+      'button:has(mat-icon[fonticon="stop"])'
+    ],
+    /* ---------------- 会话列表（批量导出） ---------------- */
+    sessionList: [
+      "conversations-list",
+      '[data-test-id="conversations-list"]',
+      "mat-nav-list",
+      "nav"
+    ],
+    sessionRow: [
+      'conversations-list a[href*="/app/"]',
+      'conversations-list [data-test-id="conversation"]',
+      '[data-test-id="conversation"]',
+      'a[href*="/app/"]',
+      'a[href*="/gem/"]'
+    ],
+    /* ---------------- 图片排除（头像 / UI 图标 / 装饰） ---------------- */
+    imageUrlExcludePatterns: [
+      /lh\d*\.googleusercontent\.com\/a\//i,
+      /gstatic\.com\/.*(?:avatar|logo|icon|sparkle|bard|gemini)/i,
+      /data:image\/svg\+xml/i,
+      /avatar|favicon|emoji|badge/i
+    ]
+  };
+  function parseSessionId2(hrefOrPath) {
+    const s = String(hrefOrPath || "");
+    const appMatch = s.match(/\/app\/([a-zA-Z0-9_-]{4,})(?:[/?#]|$)/);
+    if (appMatch) return appMatch[1];
+    const gemMatch = s.match(/\/gem\/[^/]+\/([a-zA-Z0-9_-]{4,})(?:[/?#]|$)/);
+    if (gemMatch) return gemMatch[1];
+    return "";
+  }
+  function currentSessionId2(loc = typeof location !== "undefined" ? location : null) {
+    return loc ? parseSessionId2(loc.pathname || loc.href || "") : "";
+  }
+
+  // src/adapters/gemini.js
+  var CONTROL_NODE_SELECTOR2 = 'button, svg, style, script, noscript, [aria-hidden="true"], mat-icon, elicitations-group, .elicitations-group, [data-test-id="elicitations"]';
+  function stripElicitations(text2) {
+    if (text2 === null || text2 === void 0) return "";
+    return String(text2).replace(/<ElicitationsGroup\b[^>]*>[\s\S]*?<\/ElicitationsGroup>/gi, "").replace(/<ElicitationsGroup\b[^>]*\/>/gi, "").replace(/<Elicitation\b[^>]*\/>/gi, "").trim();
+  }
+  var sleep3 = (ms) => new Promise((r) => setTimeout(r, ms));
+  function detectRoles2(messages) {
+    return messages.map((msg, i) => {
+      const tag2 = (msg.tagName || "").toLowerCase();
+      if (tag2 === "user-query" || msg.matches?.('.user-query-container, [data-test-id="user-query"]')) {
+        return ROLE.USER;
+      }
+      if (tag2 === "model-response" || msg.matches?.('.model-response-container, [data-test-id="model-response"]')) {
+        return ROLE.ASSISTANT;
+      }
+      if (msg.querySelector?.("user-query, .query-text")) return ROLE.USER;
+      if (msg.querySelector?.("model-response, message-content")) return ROLE.ASSISTANT;
+      return i % 2 === 0 ? ROLE.USER : ROLE.ASSISTANT;
+    });
+  }
+  function stripControls2(container) {
+    try {
+      const clone = container.cloneNode(true);
+      clone.querySelectorAll(CONTROL_NODE_SELECTOR2).forEach((el) => el.remove());
+      return clone;
+    } catch (e) {
+      return container;
+    }
+  }
+  function collectImages3(rootEl, slot) {
+    if (!rootEl) return [];
+    const out = [];
+    rootEl.querySelectorAll("img").forEach((img) => {
+      const src = img.getAttribute("src") || img.getAttribute("data-src") || "";
+      if (!src) return;
+      if (matchesAny(gm.imageUrlExcludePatterns, src)) return;
+      const w = img.naturalWidth || img.width || 0;
+      const h2 = img.naturalHeight || img.height || 0;
+      if (w && h2 && w < 24 && h2 < 24) return;
+      out.push(createImage({
+        src,
+        alt: img.getAttribute("alt") || "",
+        basename: "",
+        slot,
+        el: img
+      }));
+    });
+    return out;
+  }
+  async function pickThinkingRoot2(msgContainer) {
+    const think = findFirst(gm.thinkContent, msgContainer);
+    if (!think) return null;
+    let body = findFirst(gm.thinkBody, think) || think;
+    if ((body.textContent || "").trim().length > 0) {
+      return body === think ? stripThinkingHeader(think) : body;
+    }
+    const toggle = findFirst(gm.thinkToggle, msgContainer) || think;
+    const expanded = toggle.getAttribute?.("aria-expanded");
+    if (expanded !== "true") {
+      try {
+        toggle.click();
+        await sleep3(260);
+      } catch (e) {
+      }
+    }
+    body = findFirst(gm.thinkBody, think) || think;
+    if ((body.textContent || "").trim().length === 0) return null;
+    return body === think ? stripThinkingHeader(think) : body;
+  }
+  function stripThinkingHeader(thinkEl) {
+    try {
+      const clone = thinkEl.cloneNode(true);
+      clone.querySelectorAll("mat-expansion-panel-header, .thoughts-header, button, mat-icon, svg").forEach((el) => el.remove());
+      return clone;
+    } catch (e) {
+      return thinkEl;
+    }
+  }
+  function pickAnswerRoot2(msgContainer) {
+    const think = findFirst(gm.thinkContent, msgContainer);
+    const candidates = findAllFirstMatch(gm.answerBody, msgContainer);
+    for (const cand of candidates) {
+      if (think && think.contains(cand)) continue;
+      return cand;
+    }
+    if (think) {
+      try {
+        const clone = stripControls2(msgContainer);
+        clone.querySelectorAll('model-thoughts, [data-test-id="thoughts-container"], .thoughts-wrapper, .thought-process').forEach((el) => el.remove());
+        return clone;
+      } catch (e) {
+      }
+    }
+    return msgContainer;
+  }
+  async function loadAllMessages2() {
+    const scroller = findFirst(gm.scrollArea, document);
+    let lastCount = findAllFirstMatch(gm.messageContainer, document).length;
+    if (scroller && scroller.scrollHeight > scroller.clientHeight + 40) {
+      let stable = 0;
+      for (let i = 0; i < 20; i++) {
+        if (scroller.scrollTop <= 2) break;
+        scroller.scrollTop = 0;
+        await sleep3(300);
+        const count = findAllFirstMatch(gm.messageContainer, document).length;
+        if (count === lastCount) {
+          stable++;
+          if (stable >= 2) break;
+        } else {
+          stable = 0;
+          lastCount = count;
+        }
+      }
+    }
+    return findAllFirstMatch(gm.messageContainer, document);
+  }
+  function getTitle3() {
+    const raw = (document.title || "").replace(/\s*[-|·]\s*(?:Google\s+)?Gemini.*$/i, "").replace(/^(?:Google\s+)?Gemini\s*[-|·]\s*/i, "").trim();
+    if (raw && !/^(?:google\s+)?gemini$/i.test(raw)) return raw;
+    const activeTitle = document.querySelector(
+      'conversations-list [aria-current="page"], conversations-list .selected .conversation-title, [data-test-id="conversation-title"]'
+    );
+    if (activeTitle) {
+      const t = (activeTitle.textContent || "").replace(/\s+/g, " ").trim();
+      if (t) return t.slice(0, 60);
+    }
+    const firstUser = findFirst(gm.userQuery, document) || findFirst(gm.messageContainer, document);
+    if (firstUser) {
+      const t = (firstUser.textContent || "").replace(/\s+/g, " ").trim();
+      if (t) return t.slice(0, 40);
+    }
+    return "Gemini \u5BF9\u8BDD";
+  }
+  function rowSessionId(row, idx) {
+    const href = row.getAttribute("href") || row.querySelector("a[href]")?.getAttribute("href") || "";
+    const fromHref = parseSessionId2(href);
+    if (fromHref) return { id: fromHref, href };
+    const attrId = row.getAttribute("data-conversation-id") || row.getAttribute("data-id") || "";
+    if (attrId) return { id: attrId, href: "" };
+    const titleKey = (row.textContent || "").replace(/\s+/g, " ").trim().slice(0, 40);
+    return { id: `gm-row-${idx}-${titleKey}`, href: "" };
+  }
+  function findSessionRow2(ref) {
+    const rows = findAllFirstMatch(gm.sessionRow, document);
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const info = rowSessionId(row, i);
+      if (ref.id && info.id === ref.id) return row;
+      if (ref.href && info.href && info.href === ref.href) return row;
+    }
+    if (ref.title) {
+      for (const row of rows) {
+        const t = (row.textContent || "").replace(/\s+/g, " ").trim();
+        if (t && t.startsWith(ref.title.slice(0, 30))) return row;
+      }
+    }
+    return null;
+  }
+  function fingerprint2() {
+    const msgs = findAllFirstMatch(gm.messageContainer, document);
+    const first = msgs[0];
+    const last = msgs[msgs.length - 1];
+    return [
+      msgs.length,
+      first ? (first.textContent || "").replace(/\s+/g, "").slice(0, 40) : "",
+      last ? (last.textContent || "").replace(/\s+/g, "").slice(0, 40) : ""
+    ].join("|");
+  }
+  function findScrollableAncestor2(el) {
+    let cur = el;
+    for (let i = 0; cur && i < 12; i++, cur = cur.parentElement) {
+      if (cur === document.body) break;
+      const st = window.getComputedStyle(cur);
+      if (/(auto|scroll|overlay)/.test(st.overflowY) && cur.scrollHeight > cur.clientHeight + 20) return cur;
+    }
+    return null;
+  }
+  function pickComposerInput() {
+    let best = null;
+    let bestArea = 0;
+    document.querySelectorAll('textarea, [contenteditable="true"], rich-textarea').forEach((el) => {
+      if (isOwnUI(el) || !isVisible(el)) return;
+      const r = el.getBoundingClientRect();
+      const area = r.width * r.height;
+      if (area > bestArea) {
+        bestArea = area;
+        best = el;
+      }
+    });
+    return best;
+  }
+  function climbToComposerRoot2(el) {
+    let cur = el.parentElement;
+    for (let i = 0; cur && i < 8; i++, cur = cur.parentElement) {
+      if (cur === document.body || cur === document.documentElement) break;
+      const r = cur.getBoundingClientRect();
+      if (cur.querySelector('button, [role="button"]') && r.width > 300 && r.bottom > window.innerHeight * 0.45) {
+        return cur;
+      }
+    }
+    return null;
+  }
+  var geminiAdapter = {
+    id: "gemini",
+    label: "Gemini",
+    siteLabel: "gemini.google.com",
+    match(loc = location) {
+      return /^gemini\.google\.com$/i.test(loc.hostname || "");
+    },
+    async ready() {
+      await waitUntilOrNull(
+        () => findFirst(gm.messageContainer, document),
+        { timeout: 15e3, interval: 200, label: "\u7B49\u5F85 Gemini \u6D88\u606F\u6E32\u67D3" }
+      );
+    },
+    isGenerating() {
+      const stop = findFirst(gm.stopButton, document);
+      return !!(stop && isVisible(stop));
+    },
+    getTitle: getTitle3,
+    getSessionId: currentSessionId2,
+    /** 把整段对话抽成 Turn[] */
+    async collectTurns({ onProgress } = {}) {
+      await this.ready();
+      const messages = await loadAllMessages2();
+      if (messages.length === 0) return [];
+      const roles = detectRoles2(messages);
+      const turns = [];
+      for (let i = 0; i < messages.length; i++) {
+        const el = messages[i];
+        const role = roles[i];
+        if (onProgress && i % 5 === 0) onProgress(i + 1, messages.length);
+        const turn = createTurn({ index: i, role, id: `gm-${i}` });
+        if (role === ROLE.USER) {
+          const textRoot = findFirst(gm.userText, el) || el;
+          const clone = stripControls2(textRoot);
+          turn.question = domToMarkdown(clone, { imagePlaceholder: () => "" });
+          turn.images = collectImages3(el, SLOTS.QUESTION);
+        } else {
+          const thinkRoot = await pickThinkingRoot2(el);
+          if (thinkRoot) {
+            turn.thinking = domToMarkdown(thinkRoot, { imagePlaceholder: () => "" });
+          }
+          const answerRoot = pickAnswerRoot2(el);
+          if (answerRoot) {
+            const clone = answerRoot === el ? stripControls2(el) : answerRoot;
+            turn.answer = stripElicitations(domToMarkdown(clone, { imagePlaceholder: () => "" }));
+          }
+          const thinkEl = findFirst(gm.thinkContent, el);
+          turn.images = collectImages3(answerRoot || el, SLOTS.ANSWER).filter(
+            (img) => !(thinkEl && img.el && thinkEl.contains(img.el))
+          );
+          if (thinkRoot) {
+            turn.images = turn.images.concat(
+              collectImages3(thinkRoot, SLOTS.THINKING).filter(
+                (img) => !turn.images.some((x) => x.src === img.src)
+              )
+            );
+          }
+        }
+        if (!turn.question && !turn.thinking && !turn.answer && turn.images.length === 0) continue;
+        turns.push(turn);
+      }
+      return turns;
+    },
+    /** 枚举侧边栏会话列表 */
+    async listSessions({ onProgress } = {}) {
+      const found = /* @__PURE__ */ new Map();
+      const curId = currentSessionId2();
+      const harvest = () => {
+        const rows = findAllFirstMatch(gm.sessionRow, document);
+        rows.forEach((row, idx) => {
+          const { id, href } = rowSessionId(row, idx);
+          if (!id || found.has(id)) return;
+          const title = (row.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80);
+          if (!title) return;
+          const absHref = href ? href.startsWith("http") ? href : `${location.origin}${href.startsWith("/") ? "" : "/"}${href}` : "";
+          found.set(id, {
+            id,
+            title,
+            href: absHref,
+            active: !!curId && id === curId || row.getAttribute("aria-current") === "page" || /selected|active/i.test(String(row.className || ""))
+          });
+        });
+      };
+      harvest();
+      const listRoot = findFirst(gm.sessionList, document) || document.body;
+      const scroller = findScrollableAncestor2(listRoot) || listRoot;
+      let last = found.size;
+      let stable = 0;
+      for (let i = 0; i < 40; i++) {
+        if (scroller && scroller.scrollHeight > scroller.clientHeight + 20) {
+          scroller.scrollTop = scroller.scrollHeight;
+        }
+        await sleep3(220);
+        harvest();
+        if (found.size === last) {
+          stable++;
+          if (stable >= 3) break;
+        } else {
+          stable = 0;
+          last = found.size;
+        }
+        if (onProgress) onProgress(found.size);
+      }
+      if (curId && !found.has(curId)) {
+        found.set(curId, {
+          id: curId,
+          title: `${getTitle3()}\uFF08\u5F53\u524D\uFF09`,
+          href: location.href,
+          active: true
+        });
+      }
+      return Array.from(found.values());
+    },
+    /** 打开指定会话 */
+    async openSession(ref) {
+      const before = fingerprint2();
+      const target = ref && ref.id ? ref.id : "";
+      const row = findSessionRow2(ref || {});
+      if (row) {
+        try {
+          row.scrollIntoView({ block: "center" });
+          await sleep3(120);
+          row.click();
+        } catch (e) {
+          if (ref && ref.href) location.href = ref.href;
+        }
+      } else if (ref && ref.href) {
+        location.href = ref.href;
+      } else if (target && !target.startsWith("gm-row-")) {
+        location.href = `${location.origin}/app/${target}`;
+      } else {
+        return false;
+      }
+      return await this.waitForSession(target, 3e4, before);
+    },
+    async waitForSession(id, timeout = 3e4, beforeFp = "") {
+      const started = Date.now();
+      await waitUntilOrNull(
+        () => id && !id.startsWith("gm-row-") && location.href.includes(id) || fingerprint2() !== beforeFp,
+        { timeout: 8e3, interval: 150, label: "\u7B49\u5F85 Gemini \u4F1A\u8BDD\u5207\u6362" }
+      );
+      await waitUntilOrNull(
+        () => findAllFirstMatch(gm.messageContainer, document).length > 0,
+        { timeout: Math.max(4e3, timeout - (Date.now() - started)), interval: 200, label: "\u7B49\u5F85 Gemini \u6D88\u606F\u6E32\u67D3" }
+      );
+      await waitUntilStable(
+        () => String(findAllFirstMatch(gm.messageContainer, document).length),
+        { timeout: 12e3, interval: 250, stableFor: 700, label: "\u7B49\u5F85 Gemini \u5185\u5BB9\u7A33\u5B9A" }
+      ).catch(() => null);
+      if (this.isGenerating()) {
+        await waitUntilOrNull(() => !this.isGenerating(), { timeout: 9e4, interval: 500, label: "\u7B49\u5F85\u751F\u6210\u7ED3\u675F" });
+      }
+      return fingerprint2() !== beforeFp || findAllFirstMatch(gm.messageContainer, document).length > 0;
+    },
+    resolveUiAnchor() {
+      for (let i = 0; i < gm.composerAnchor.length; i++) {
+        const bar = document.querySelector(gm.composerAnchor[i]);
+        if (!bar || isOwnUI(bar)) continue;
+        if (bar.parentElement && bar.tagName.toLowerCase() === "rich-textarea") {
+          const root = climbToComposerRoot2(bar);
+          if (root) return { root, before: null };
+        }
+        return { root: bar, before: bar.lastElementChild };
+      }
+      const ta = pickComposerInput();
+      if (ta) {
+        const root = climbToComposerRoot2(ta);
+        if (root) return { root, before: null };
+      }
+      return null;
+    },
+    homeUrl() {
+      return `${location.origin}/app`;
+    },
+    async diagnose() {
+      const report = {
+        adapter: "gemini",
+        url: location.href,
+        host: location.host,
+        port: location.port,
+        title: document.title,
+        sessionId: currentSessionId2(),
+        selectors: {}
+      };
+      const probes = {
+        messageContainer: gm.messageContainer,
+        userQuery: gm.userQuery,
+        modelResponse: gm.modelResponse,
+        thinkContent: gm.thinkContent,
+        answerBody: gm.answerBody,
+        scrollArea: gm.scrollArea,
+        sessionRow: gm.sessionRow,
+        composerAnchor: gm.composerAnchor,
+        stopButton: gm.stopButton
+      };
+      for (const [label, chain] of Object.entries(probes)) {
+        report.selectors[label] = chain.map((sel, i) => {
+          let count = 0;
+          try {
+            count = document.querySelectorAll(sel).length;
+          } catch (e) {
+            count = -1;
+          }
+          return { selector: sel, count, primary: i === 0 };
+        });
+      }
+      try {
+        const msgs = findAllFirstMatch(gm.messageContainer, document);
+        report.messageCount = msgs.length;
+        if (msgs.length) {
+          const first = msgs[0];
+          report.firstMessageSample = {
+            role: detectRoles2([first])[0],
+            hasThink: !!findFirst(gm.thinkContent, first),
+            hasAnswer: !!findFirst(gm.answerBody, first),
+            hasKatex: first.querySelectorAll(".katex").length,
+            hasDataMath: first.querySelectorAll("[data-math]").length,
+            textHead: (first.textContent || "").replace(/\s+/g, " ").slice(0, 160)
+          };
+        }
+      } catch (e) {
+        report.sampleError = String(e && e.message || e);
+      }
+      return report;
+    }
+  };
+
   // src/adapters/index.js
-  var ADAPTERS = [deepseekAdapter, dshAdapter];
+  var ADAPTERS = [deepseekAdapter, geminiAdapter, dshAdapter];
   function resolveAdapter(loc = location) {
     for (const adapter2 of ADAPTERS) {
       try {
@@ -5162,6 +5967,7 @@ ${quoted}`;
       head = lines.join("\n");
     }
     const bodies = [];
+    const collectedRefs = /* @__PURE__ */ new Map();
     let kept = 0;
     let skipped = 0;
     for (const turn of turns) {
@@ -5176,6 +5982,13 @@ ${quoted}`;
         skipped++;
         continue;
       }
+      if (s.answer && Array.isArray(turn.references)) {
+        for (const r of turn.references) {
+          if (r && r.num != null && !collectedRefs.has(r.num)) {
+            collectedRefs.set(r.num, r);
+          }
+        }
+      }
       bodies.push(md.trim());
       kept++;
     }
@@ -5187,6 +6000,17 @@ ${quoted}`;
 ${body}
 ` : `${body}
 `;
+    if (collectedRefs.size > 0) {
+      const refLines = ["### References", ""];
+      for (const r of [...collectedRefs.values()].sort((a, b) => a.num - b.num)) {
+        refLines.push(formatRefLine(r.num, r.title, r.url));
+      }
+      merged += `
+---
+
+${refLines.join("\n")}
+`;
+    }
     if (inlineImagePathMap && inlineImagePathMap.size > 0) {
       merged = rewriteInlineImagePaths(merged, inlineImagePathMap);
     }
@@ -5212,6 +6036,17 @@ ${body}
       url: meta.url || "",
       exportedAt: meta.timeIso || (/* @__PURE__ */ new Date()).toISOString(),
       selection: SLOTS.filter((s) => slots[s]),
+      references: (() => {
+        const m = /* @__PURE__ */ new Map();
+        for (const t of turns) {
+          const s = t.__slots || slots;
+          if (!s.answer || !Array.isArray(t.references)) continue;
+          for (const r of t.references) {
+            if (r && r.num != null && !m.has(r.num)) m.set(r.num, r);
+          }
+        }
+        return m.size ? [...m.values()].sort((a, b) => a.num - b.num) : void 0;
+      })(),
       messages: turns.map((t) => {
         const s = t.__slots || slots;
         const info = turnContentInfo(t, s);
@@ -5257,6 +6092,20 @@ ${body}
       }
       lines.push("");
     }
+    return lines.join("\n");
+  }
+  function buildFailureReport(failures, meta = {}) {
+    const lines = ["# \u6279\u91CF\u5BFC\u51FA\u5931\u8D25\u6E05\u5355", ""];
+    if (meta.site) lines.push(`> \u6765\u6E90\u7AD9\u70B9\uFF1A${meta.site}`);
+    if (meta.time) lines.push(`> \u5BFC\u51FA\u65F6\u95F4\uFF1A${meta.time}`);
+    lines.push(`> \u5931\u8D25\u6570\u91CF\uFF1A${(failures || []).length}`);
+    lines.push("");
+    for (const item of failures || []) {
+      lines.push(`- **${item.title || "\u672A\u547D\u540D\u4F1A\u8BDD"}**`);
+      if (item.id) lines.push(`  - ID\uFF1A\`${item.id}\``);
+      lines.push(`  - \u539F\u56E0\uFF1A${item.error || "\u672A\u77E5\u9519\u8BEF"}`);
+    }
+    lines.push("");
     return lines.join("\n");
   }
   function escapeCell(s) {
@@ -42176,6 +43025,99 @@ ${text2}</tr>
   }
   var DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
+  // src/core/zip.js
+  var TEXT_ENCODER = new TextEncoder();
+  var CRC32_TABLE = (() => {
+    const table = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let j = 0; j < 8; j++) {
+        c = c & 1 ? 3988292384 ^ c >>> 1 : c >>> 1;
+      }
+      table[i] = c >>> 0;
+    }
+    return table;
+  })();
+  function zipCrc32(bytes) {
+    let crc = 4294967295;
+    for (let i = 0; i < bytes.length; i++) {
+      crc = CRC32_TABLE[(crc ^ bytes[i]) & 255] ^ crc >>> 8;
+    }
+    return (crc ^ 4294967295) >>> 0;
+  }
+  function zipDosTime(date) {
+    const year = Math.max(1980, date.getFullYear());
+    return {
+      time: date.getHours() << 11 | date.getMinutes() << 5 | Math.floor(date.getSeconds() / 2),
+      date: year - 1980 << 9 | date.getMonth() + 1 << 5 | date.getDate()
+    };
+  }
+  function toBytes(content) {
+    if (content instanceof Uint8Array) return content;
+    if (content instanceof ArrayBuffer) return new Uint8Array(content);
+    return TEXT_ENCODER.encode(String(content ?? ""));
+  }
+  function makeZipBlob(files) {
+    const chunks = [];
+    const central = [];
+    let offset = 0;
+    const now = zipDosTime(/* @__PURE__ */ new Date());
+    for (const file of files) {
+      const nameBytes = TEXT_ENCODER.encode(String(file.name || "file"));
+      const contentBytes = toBytes(file.content);
+      const crc = zipCrc32(contentBytes);
+      const local = new Uint8Array(30 + nameBytes.length);
+      const localView = new DataView(local.buffer);
+      localView.setUint32(0, 67324752, true);
+      localView.setUint16(4, 20, true);
+      localView.setUint16(6, 2048, true);
+      localView.setUint16(8, 0, true);
+      localView.setUint16(10, now.time, true);
+      localView.setUint16(12, now.date, true);
+      localView.setUint32(14, crc, true);
+      localView.setUint32(18, contentBytes.length, true);
+      localView.setUint32(22, contentBytes.length, true);
+      localView.setUint16(26, nameBytes.length, true);
+      localView.setUint16(28, 0, true);
+      local.set(nameBytes, 30);
+      const centralHeader = new Uint8Array(46 + nameBytes.length);
+      const centralView = new DataView(centralHeader.buffer);
+      centralView.setUint32(0, 33639248, true);
+      centralView.setUint16(4, 20, true);
+      centralView.setUint16(6, 20, true);
+      centralView.setUint16(8, 2048, true);
+      centralView.setUint16(10, 0, true);
+      centralView.setUint16(12, now.time, true);
+      centralView.setUint16(14, now.date, true);
+      centralView.setUint32(16, crc, true);
+      centralView.setUint32(20, contentBytes.length, true);
+      centralView.setUint32(24, contentBytes.length, true);
+      centralView.setUint16(28, nameBytes.length, true);
+      centralView.setUint16(30, 0, true);
+      centralView.setUint16(32, 0, true);
+      centralView.setUint16(34, 0, true);
+      centralView.setUint16(36, 0, true);
+      centralView.setUint32(38, 0, true);
+      centralView.setUint32(42, offset, true);
+      centralHeader.set(nameBytes, 46);
+      chunks.push(local, contentBytes);
+      central.push(centralHeader);
+      offset += local.length + contentBytes.length;
+    }
+    const centralSize = central.reduce((sum, item) => sum + item.length, 0);
+    const end = new Uint8Array(22);
+    const endView = new DataView(end.buffer);
+    endView.setUint32(0, 101010256, true);
+    endView.setUint16(4, 0, true);
+    endView.setUint16(6, 0, true);
+    endView.setUint16(8, files.length, true);
+    endView.setUint16(10, files.length, true);
+    endView.setUint32(12, centralSize, true);
+    endView.setUint32(16, offset, true);
+    endView.setUint16(20, 0, true);
+    return new Blob([...chunks, ...central, end], { type: "application/zip" });
+  }
+
   // src/content/exportRunner.js
   var FORMATS = {
     md: { label: "Markdown", ext: ".md", mime: "text/markdown" },
@@ -42392,6 +43334,15 @@ ${text2}</tr>
     if (files.length === 0) {
       return { ok: false, files: [], warnings: ["\u6CA1\u6709\u751F\u6210\u4EFB\u4F55\u6587\u4EF6"], baseFolder: "", usedDirHandle: false };
     }
+    if (req.collectOnly) {
+      return {
+        ok: true,
+        files: files.map((f) => ({ path: f.path, dataUrl: f.dataUrl, kind: f.kind, bytes: f.bytes })),
+        warnings: warningsOut,
+        baseFolder: "",
+        usedDirHandle: false
+      };
+    }
     progress(allImages.length + 3, allImages.length + 3, "\u5199\u5165\u6587\u4EF6");
     const saved = await persistFiles(files, settings, mode, log, warningsOut);
     return {
@@ -42520,6 +43471,41 @@ ${text2}</tr>
     const final = saved.files && saved.files[0] && saved.files[0].path || name;
     return final;
   }
+  async function writeBatchFailures(failures, meta, settings, log) {
+    if (!failures || !failures.length) return null;
+    const md = buildFailureReport(failures, {
+      site: meta?.site || "",
+      time: formatNow()
+    });
+    const name = `_export-failures_${stamp()}.md`;
+    const file = { path: name, dataUrl: textToDataUrl(md, "text/markdown"), kind: "md", bytes: md.length };
+    const saved = await persistFiles([file], settings, "batch", log || (() => {
+    }), []);
+    if (!saved.ok) return null;
+    return saved.files && saved.files[0] && saved.files[0].path || name;
+  }
+  function downloadFilesAsZip(files, filename = `deepseek-batch_${stamp()}.zip`) {
+    const entries = (files || []).map((f) => {
+      const raw = String(f.dataUrl || "");
+      const comma = raw.indexOf(",");
+      const b64 = comma >= 0 ? raw.slice(comma + 1) : "";
+      const bin2 = atob(b64);
+      const bytes = new Uint8Array(bin2.length);
+      for (let i = 0; i < bin2.length; i++) bytes[i] = bin2.charCodeAt(i);
+      return { name: f.path, content: bytes };
+    });
+    const blob = makeZipBlob(entries);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1e4);
+    return { filename, count: entries.length, bytes: blob.size };
+  }
 
   // src/core/aiClassify.js
   function parseSubjects(list2) {
@@ -42598,6 +43584,10 @@ ${text2}</tr>
       running: false,
       progress: null,
       log: [],
+      incrementalOnly: false,
+      lastAnchorMs: null,
+      zipMode: false,
+      failedIds: /* @__PURE__ */ new Set(),
       /** 会话 id → { result, folder }（批量归类结果，用于列表展示与索引） */
       categories: /* @__PURE__ */ new Map()
     };
@@ -43339,15 +44329,27 @@ ${turn.thinking}
     async function scanSessions() {
       if (bat.scanning) return;
       bat.scanning = true;
+      bat.error = "";
       renderBody();
       try {
-        const sessions = await adapter2.listSessions({
+        bat.lastAnchorMs = await loadExportAnchor(adapter2.id);
+        const boundary = bat.incrementalOnly && bat.lastAnchorMs ? bat.lastAnchorMs : null;
+        let sessions = await adapter2.listSessions({
+          boundary,
           onProgress: (n) => {
             bat.scanHint = `\u5DF2\u627E\u5230 ${n} \u4E2A\u4F1A\u8BDD\u2026`;
             const el = panelEls && panelEls.body.querySelector(".dsx-load-hint");
             if (el) el.textContent = bat.scanHint;
           }
         });
+        if (boundary) {
+          sessions = sessions.filter((s) => {
+            const raw = Number(s.updatedAt);
+            if (!Number.isFinite(raw) || raw <= 0) return true;
+            const ms = raw < 1e10 ? raw * 1e3 : raw;
+            return ms > boundary;
+          });
+        }
         bat.sessions = sessions;
         bat.selected = new Set(sessions.map((s) => s.id));
         bat.scanned = true;
@@ -43443,7 +44445,7 @@ ${turn.thinking}
       }));
       sec.appendChild(h(
         "div",
-        { class: "dsx-row", style: { marginTop: "8px" } },
+        { class: "dsx-row", style: { marginTop: "8px", flexWrap: "wrap", gap: "6px" } },
         h("button", { class: "dsx-btn dsx-sm", text: "\u5168\u9009", onClick: () => {
           bat.sessions.forEach((s) => bat.selected.add(s.id));
           renderBody();
@@ -43456,6 +44458,43 @@ ${turn.thinking}
           filtered.forEach((s) => bat.selected.add(s.id));
           renderBody();
         } }),
+        bat.failedIds.size > 0 ? h("button", {
+          class: "dsx-btn dsx-sm",
+          text: `\u4EC5\u9009\u5931\u8D25\u9879 (${bat.failedIds.size})`,
+          onClick: () => {
+            bat.selected = new Set(bat.sessions.filter((s) => bat.failedIds.has(s.id)).map((s) => s.id));
+            renderBody();
+          }
+        }) : null,
+        h(
+          "label",
+          {
+            class: `dsx-chip dsx-mini${bat.incrementalOnly ? " dsx-on" : ""}`,
+            title: bat.lastAnchorMs ? `\u4E0A\u6B21\u5BFC\u51FA\uFF1A${formatNow(new Date(bat.lastAnchorMs))}` : "\u6682\u65E0\u5386\u53F2\u951A\u70B9\uFF0C\u9996\u6B21\u5C06\u62C9\u53D6\u5168\u90E8",
+            onClick: (e) => {
+              e.preventDefault();
+              bat.incrementalOnly = !bat.incrementalOnly;
+              bat.scanned = false;
+              scanSessions();
+            }
+          },
+          h("span", { class: "dsx-tick", html: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" width="10" height="10"><path d="M20 6L9 17l-5-5"/></svg>' }),
+          h("span", { text: "\u4EC5\u65B0\u589E/\u66F4\u65B0" })
+        ),
+        !settings.useDirectoryHandle ? h(
+          "label",
+          {
+            class: `dsx-chip dsx-mini${bat.zipMode ? " dsx-on" : ""}`,
+            title: "\u672A\u6388\u6743\u672C\u5730\u6587\u4EF6\u5939\u65F6\uFF0C\u6253\u5305\u4E3A\u5355\u4E2A ZIP \u4E0B\u8F7D",
+            onClick: (e) => {
+              e.preventDefault();
+              bat.zipMode = !bat.zipMode;
+              renderBody();
+            }
+          },
+          h("span", { class: "dsx-tick", html: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" width="10" height="10"><path d="M20 6L9 17l-5-5"/></svg>' }),
+          h("span", { text: "\u6253\u5305 ZIP" })
+        ) : null,
         h("button", { class: "dsx-iconbtn", title: "\u91CD\u65B0\u626B\u63CF", onClick: () => {
           bat.scanned = false;
           scanSessions();
@@ -43572,8 +44611,13 @@ ${turn.thinking}
       bat.running = true;
       bat.cancel = false;
       bat.log = [];
+      bat.failedIds = /* @__PURE__ */ new Set();
       renderBody();
+      const runAt = Date.now();
+      const useZip = !settings.useDirectoryHandle && bat.zipMode;
+      const zipCollector = [];
       const entries = [];
+      const failures = [];
       let okCount = 0;
       let failCount = 0;
       for (let i = 0; i < chosen.length; i++) {
@@ -43594,6 +44638,8 @@ ${turn.thinking}
           if (!turns.length) {
             logLine(`  \u21B3 \u6CA1\u6709\u8BFB\u5230\u6D88\u606F\uFF0C\u8DF3\u8FC7`, "err");
             failCount++;
+            bat.failedIds.add(s.id);
+            failures.push({ id: s.id, title: s.title, error: "\u6CA1\u6709\u8BFB\u5230\u6D88\u606F" });
             continue;
           }
           let category = "";
@@ -43621,10 +44667,12 @@ ${turn.thinking}
             batchIndex: i,
             category,
             keepSubfolder: aiCfg.enabled && category ? aiCfg.keepSessionSubfolder !== false : void 0,
+            collectOnly: useZip,
             onLog: (m, k) => logLine(`  \u21B3 ${m}`, k)
           });
           if (result.ok) {
             okCount++;
+            if (useZip && result.files) zipCollector.push(...result.files);
             entries.push({
               title: s.title,
               messageCount: turns.length,
@@ -43634,22 +44682,58 @@ ${turn.thinking}
             logLine(`  \u21B3 \u5B8C\u6210\uFF1A${result.files.length} \u4E2A\u6587\u4EF6`, "ok");
           } else {
             failCount++;
-            logLine(`  \u21B3 \u5931\u8D25\uFF1A${(result.warnings || []).join("\uFF1B")}`, "err");
+            bat.failedIds.add(s.id);
+            const errMsg = (result.warnings || []).join("\uFF1B") || "\u5BFC\u51FA\u5931\u8D25";
+            failures.push({ id: s.id, title: s.title, error: errMsg });
+            logLine(`  \u21B3 \u5931\u8D25\uFF1A${errMsg}`, "err");
           }
         } catch (e) {
           failCount++;
+          bat.failedIds.add(s.id);
+          failures.push({ id: s.id, title: s.title, error: e.message });
           logLine(`  \u21B3 \u5F02\u5E38\uFF1A${e.message}`, "err");
         }
         renderBody();
-        await sleep3(300);
+        await sleep4(300);
       }
-      if (settings.batchIndex && entries.length) {
-        try {
-          const p = await writeBatchIndex(entries, settings, (m, k) => logLine(m, k));
-          logLine(p ? `\u5DF2\u751F\u6210\u7D22\u5F15\u6587\u4EF6\uFF1A${p}` : "\u7D22\u5F15\u6587\u4EF6\u672A\u751F\u6210", p ? "ok" : "err");
-        } catch (e) {
-          logLine(`\u7D22\u5F15\u751F\u6210\u5931\u8D25\uFF1A${e.message}`, "err");
+      if (useZip) {
+        if (settings.batchIndex && entries.length) {
+          const idxMd = buildBatchIndex(entries, {
+            title: "\u6279\u91CF\u5BFC\u51FA\u7D22\u5F15",
+            time: formatNow(),
+            formats: (settings.batchFormats || ["md"]).join(" / ")
+          });
+          zipCollector.push({ path: "00-\u7D22\u5F15.md", dataUrl: textToDataUrl(idxMd, "text/markdown") });
         }
+        if (failures.length) {
+          const failMd = buildFailureReport(failures, { site: adapter2.siteLabel || adapter2.label, time: formatNow() });
+          zipCollector.push({ path: "_export-failures.md", dataUrl: textToDataUrl(failMd, "text/markdown") });
+        }
+        if (zipCollector.length) {
+          const zipRes = downloadFilesAsZip(zipCollector);
+          logLine(`\u5DF2\u6253\u5305 ZIP \u4E0B\u8F7D\uFF1A${zipRes.filename}\uFF08${zipRes.count} \u4E2A\u6587\u4EF6\uFF09`, "ok");
+        }
+      } else {
+        if (settings.batchIndex && entries.length) {
+          try {
+            const p = await writeBatchIndex(entries, settings, (m, k) => logLine(m, k));
+            logLine(p ? `\u5DF2\u751F\u6210\u7D22\u5F15\u6587\u4EF6\uFF1A${p}` : "\u7D22\u5F15\u6587\u4EF6\u672A\u751F\u6210", p ? "ok" : "err");
+          } catch (e) {
+            logLine(`\u7D22\u5F15\u751F\u6210\u5931\u8D25\uFF1A${e.message}`, "err");
+          }
+        }
+        if (failures.length) {
+          try {
+            const fp = await writeBatchFailures(failures, { site: adapter2.siteLabel || adapter2.label }, settings, (m, k) => logLine(m, k));
+            if (fp) logLine(`\u5DF2\u751F\u6210\u5931\u8D25\u6E05\u5355\uFF1A${fp}`, "err");
+          } catch (e) {
+            logLine(`\u5931\u8D25\u6E05\u5355\u751F\u6210\u5931\u8D25\uFF1A${e.message}`, "err");
+          }
+        }
+      }
+      if (failCount === 0 && !bat.cancel && okCount > 0) {
+        await saveExportAnchor(adapter2.id, runAt);
+        bat.lastAnchorMs = runAt;
       }
       bat.running = false;
       bat.progress = "";
@@ -43698,12 +44782,12 @@ ${turn.thinking}
       }
     };
   }
-  function sleep3(ms) {
+  function sleep4(ms) {
     return new Promise((r) => setTimeout(r, ms));
   }
 
   // src/content/index.js
-  var BUILD_TAG = "1.0.1+2026-09";
+  var BUILD_TAG = "1.2.1+2026-12";
   var LOG = (...args) => console.debug("[DSX]", ...args);
   LOG(`\u5185\u5BB9\u811A\u672C\u5DF2\u52A0\u8F7D\uFF0C\u6784\u5EFA ${BUILD_TAG}\uFF0C\u9875\u9762 ${location.host}`);
   var adapter = null;
@@ -43819,6 +44903,13 @@ ${turn.thinking}
         dshTreeItem: q('div[role="treeitem"]'),
         dshMarkdown: q('div[class*="_markdown"]'),
         dshThink: q('div[data-variant="think"]'),
+        // Gemini
+        gmUserQuery: q("user-query"),
+        gmModelResponse: q("model-response"),
+        gmMessageContent: q("message-content"),
+        gmThoughts: q("model-thoughts"),
+        gmScroller: q("infinite-scroller"),
+        gmConversationsList: q("conversations-list"),
         // 通用
         textarea: q("textarea"),
         bodyTextHead: (document.body && document.body.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80)

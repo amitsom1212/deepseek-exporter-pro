@@ -10,7 +10,7 @@
  * - 会话 id 不在 DOM 里，SPA 也没有按会话的路由，
  *   所以批量导出用「点侧边栏行 → 等内容变化 → 抽取」这一套 DOM 流程。
  *
- * 最近验证：dsh 0.1.5-rc.1（本地源码）
+ * 最近验证：dsh 0.3.0-rc.3（向后兼容 0.1.5-rc.1）
  *
  * @file src/adapters/dsh.js
  */
@@ -35,11 +35,15 @@ export const dshSelectors = {
     '[data-conversation-scroll] div[class*="_column"]',
     '[data-conversation-scroll]'
   ],
-  /** 单条流程条目 */
+  /**
+   * 单条流程条目（与 DSH 自身 use-chat-viewport.ts 保持一致）。
+   * 注意：不要用 `[data-chat-flow] > [data-chat-flow-key]`！
+   * 0.3.x 在 `[data-chat-flow]` 下多包了一层 `[data-slot="conversation.chat.flow"]`，
+   * 用直接子代 `>` 会漏掉所有外层 user / assistant-step[response]，只命中步骤组里的 reasoning。
+   */
   item: [
-    '[data-chat-flow] > [data-chat-flow-key]',
-    '[data-chat-flow-key]',
-    '[data-chat-flow-kind]'
+    '[data-chat-flow-key]:not([data-chat-group-key]):not([data-chat-flow-kind="turn-process"])',
+    '[data-chat-flow-kind]:not([data-chat-flow-kind="turn-process"])'
   ],
   /** 滚动容器 */
   scroll: [
@@ -146,12 +150,37 @@ function kindOf(el) {
   return el.getAttribute('data-chat-flow-kind') || 'unknown';
 }
 
-/** 展开页面上所有折叠块（思考 / 回合过程），否则拿不到正文 */
+/** 思考块及其内部渲染节点选择器（避免展开后的 MarkdownText 被当成正文） */
+const THINKING_SCOPE_SELECTOR = [
+  '[data-variant="think"]',
+  '[class*="_thinkBody"]',
+  '[data-turn-process-inline]',
+  '[data-chat-group-part="reasoning"]',
+  '[data-markdown-variant="compact"]'
+].join(',');
+
+/** 判断元素是否位于思考区域内部 */
+function isInsideThinking(el) {
+  return !!(el && el.closest && el.closest(THINKING_SCOPE_SELECTOR));
+}
+
+/** 展开页面上所有折叠块（步骤组 / 思考 / 回合过程），否则拿不到正文 */
 async function expandAllCollapsed(limit = 400) {
+  let clicked = 0;
+  // 0.3.x 将思考等过程内容包在 [data-step-process] 步骤组里，先展开外层步骤组
+  const groupBtns = Array.from(document.querySelectorAll('[data-step-process] button[aria-expanded="false"]'));
+  for (const btn of groupBtns.slice(0, limit)) {
+    try {
+      btn.click();
+      clicked++;
+      if (clicked % 8 === 0) await sleep(60);
+    } catch (e) { /* 忽略 */ }
+  }
+  if (groupBtns.length > 0) await sleep(200);
+
   const rows = Array.from(document.querySelectorAll('[data-disclosure-row]'))
     .filter(r => r.getAttribute('aria-expanded') === 'false');
-  let clicked = 0;
-  for (const row of rows.slice(0, limit)) {
+  for (const row of rows.slice(0, Math.max(0, limit - clicked))) {
     try {
       row.click();
       clicked++;
@@ -250,21 +279,25 @@ function collectImages(root, slot, flowOrigin) {
   return out;
 }
 
-/** 从一条 assistant-step 里抽出正文与思考 */
+/** 从一条 assistant-step 里抽出正文（严格排除思考块子树） */
 function extractAssistant(item) {
-  let answer = '';
-  const answerRoots = findAllFirstMatch(dshSelectors.markdown, item);
+  if (item.getAttribute('data-chat-group-part') === 'reasoning') return '';
+  const answerRoots = findAllFirstMatch(dshSelectors.markdown, item)
+    .filter(root => !isInsideThinking(root));
   if (answerRoots.length) {
-    answer = answerRoots
+    return answerRoots
       .map(root => domToMarkdown(root, { imagePlaceholder: () => '' }))
       .filter(Boolean)
       .join('\n\n');
-  } else {
-    // 没有 markdown 容器（纯文本/工具输出）：取条目自身的文本
-    const body = item.querySelector('[class*="_body"]') || item;
-    answer = domToMarkdown(body, { imagePlaceholder: () => '' });
   }
-  return answer;
+  // 没有正文 markdown 容器（纯文本/兜底）：克隆后剥离所有思考子树再转换，避免误抓思考内容
+  const source = item.querySelector('[class*="_body"]') || item;
+  const clone = source.cloneNode(true);
+  if (clone.querySelectorAll) {
+    clone.querySelectorAll(`${THINKING_SCOPE_SELECTOR},[class*="_reasoning"]`).forEach(el => el.remove());
+  }
+  if (!(clone.textContent || '').trim()) return '';
+  return domToMarkdown(clone, { imagePlaceholder: () => '' });
 }
 
 function extractThinking(item) {
@@ -373,16 +406,35 @@ export const dshAdapter = {
       }
 
       if (KIND_ASSISTANT.includes(kind)) {
-        const turn = createTurn({ index: turns.length, role: ROLE.ASSISTANT, id: `dsh-a-${turns.length}` });
-        turn.answer = extractAssistant(item);
-        turn.thinking = extractThinking(item);
-        turn.images = collectImages(item, SLOTS.ANSWER);
+        const groupPart = item.getAttribute('data-chat-group-part') || '';
+        const nodeKey = item.getAttribute('data-chat-node-key') || '';
+        const answer = groupPart === 'reasoning' ? '' : extractAssistant(item);
+        const thinking = groupPart === 'response' ? '' : extractThinking(item);
+        const images = collectImages(item, SLOTS.ANSWER);
+        if (!answer && !thinking && !images.length) continue;
+
         if (pendingUser) {
-          // 把提问挂到同一个「问答对」上：先输出用户，再输出 AI
           turns.push(pendingUser);
           pendingUser = null;
         }
-        if (turn.answer || turn.thinking || turn.images.length) turns.push(turn);
+        // 新版 DSH 会把同一个 assistant-step 拆成 reasoning / response 两条 DOM：
+        // 若 nodeKey 相同，合并回同一条 AI 消息，避免思考和回答变成两条。
+        const prev = turns[turns.length - 1];
+        if (nodeKey && prev && prev.role === ROLE.ASSISTANT && prev._dshNodeKey === nodeKey) {
+          if (thinking) prev.thinking = prev.thinking ? `${prev.thinking}\n\n${thinking}` : thinking;
+          if (answer) prev.answer = prev.answer ? `${prev.answer}\n\n${answer}` : answer;
+          if (images.length) {
+            prev.images = prev.images.concat(images.filter(x => !prev.images.some(y => y.src === x.src)));
+          }
+          continue;
+        }
+
+        const turn = createTurn({ index: turns.length, role: ROLE.ASSISTANT, id: `dsh-a-${turns.length}` });
+        turn.answer = answer;
+        turn.thinking = thinking;
+        turn.images = images;
+        if (nodeKey) turn._dshNodeKey = nodeKey;
+        turns.push(turn);
         continue;
       }
 
@@ -397,8 +449,12 @@ export const dshAdapter = {
     }
     flush();
 
-    // 重新编号
-    turns.forEach((t, i) => { t.index = i; t.id = t.id || `dsh-${i}`; });
+    // 重新编号并清理内部字段
+    turns.forEach((t, i) => {
+      t.index = i;
+      t.id = t.id || `dsh-${i}`;
+      delete t._dshNodeKey;
+    });
     return turns;
   },
 

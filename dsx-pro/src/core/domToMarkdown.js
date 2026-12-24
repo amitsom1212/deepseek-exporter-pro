@@ -60,7 +60,7 @@ export function extractLatex(el) {
   if (script && script.textContent.trim()) {
     return { tex: script.textContent.trim(), source: 'mathjax-script' };
   }
-  const latexAttr = el.getAttribute?.('data-latex') || el.getAttribute?.('data-tex');
+  const latexAttr = el.getAttribute?.('data-latex') || el.getAttribute?.('data-tex') || el.getAttribute?.('data-math');
   if (latexAttr && latexAttr.trim()) return { tex: latexAttr.trim(), source: 'attr' };
   // 3) 兜底：整体文本（会丢失结构，但总比丢公式好）
   const text = (el.textContent || '').trim();
@@ -69,8 +69,9 @@ export function extractLatex(el) {
 
 function isDisplayMath(el) {
   if (el.classList?.contains('katex-display')) return true;
+  if (el.classList?.contains('math-block')) return true;
   if (el.classList?.contains('display')) return true;
-  if (el.closest?.('.katex-display, mjx-container[display="true"]')) return true;
+  if (el.closest?.('.katex-display, .math-block, mjx-container[display="true"]')) return true;
   const style = el.getAttribute?.('style') || '';
   return /display\s*:\s*block/.test(style);
 }
@@ -78,12 +79,14 @@ function isDisplayMath(el) {
 /** 代码块语言探测 */
 function detectCodeLanguage(el) {
   // 1) 语言标注在独立的「代码块顶栏」里（DeepSeek 的 .md-code-block-banner、
-  //    DSH 的 [data-code-block-banner]），顶栏里还可能混着复制按钮，只取第一行纯词
+  //    DSH 的 [data-code-block-banner]、Gemini 的 .code-block-decoration），顶栏里还可能混着复制按钮，只取第一行纯词
   const banner = el.querySelector?.(
-    '[data-code-block-banner], [class*="code-block-banner"], [class*="codeblock-banner"], [class*="code-banner"]'
+    '[data-code-block-banner], [class*="code-block-banner"], [class*="codeblock-banner"], [class*="code-banner"], [class*="code-block-decoration"]'
   );
   if (banner) {
-    const first = (banner.textContent || '').split('\n')[0].trim();
+    const clone = banner.cloneNode(true);
+    clone.querySelectorAll?.('button, svg, [role="button"]').forEach(n => n.remove());
+    const first = (clone.textContent || '').trim().split('\n')[0].trim();
     if (first && first.length < 20 && /^[\w+#.-]+$/.test(first)) return first;
   }
   // 2) 语言写在 code/pre 的 class 或属性上
@@ -186,7 +189,7 @@ export function serializeNode(node, ctx) {
   }
 
   // ---------- 代码块 ----------
-  if (/code-?block|hljs|highlight/.test(cls) && el.querySelector('pre, code')) {
+  if ((tag === 'code-block' || /code-?block|hljs|highlight/.test(cls)) && el.querySelector('pre, code')) {
     const codeEl = el.querySelector('pre code') || el.querySelector('pre') || el.querySelector('code');
     const lang = detectCodeLanguage(el);
     const code = codeEl ? codeEl.textContent.replace(/\n$/, '') : '';

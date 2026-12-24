@@ -75,6 +75,8 @@ export function createTurn(init = {}) {
     answer: init.answer || '',
     /** 该消息中出现的图片资源 */
     images: init.images || [],
+    /** 该消息关联的引用来源（num, title, url） */
+    references: init.references || [],
     /** 消息时间（若页面提供，ISO 字符串） */
     time: init.time || '',
     /** 用户在 UI 里对该条的单独选择；null 表示跟随全局 */

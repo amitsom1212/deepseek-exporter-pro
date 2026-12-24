@@ -830,6 +830,7 @@ var lastDiag = "";
 var SUPPORTED_TAB_PATTERNS = [
   /^https?:\/\/chat\.deepseek\.com\//i,
   /^https?:\/\/[^/]*\.deepseek\.com\//i,
+  /^https?:\/\/gemini\.google\.com\//i,
   /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?\//i
 ];
 function isSupportedUrl(url) {
@@ -853,7 +854,7 @@ async function refreshDiagTabs() {
   if (tabs.length === 0) {
     const opt = document.createElement("option");
     opt.value = "";
-    opt.textContent = "\uFF08\u6CA1\u627E\u5230 DeepSeek / DSH \u9875\u9762\uFF0C\u8BF7\u5148\u6253\u5F00\u4E00\u4E2A\uFF09";
+    opt.textContent = "\uFF08\u6CA1\u627E\u5230 DeepSeek / Gemini / DSH \u9875\u9762\uFF0C\u8BF7\u5148\u6253\u5F00\u4E00\u4E2A\uFF09";
     sel.appendChild(opt);
     return tabs;
   }
@@ -908,7 +909,7 @@ async function runDiagnose() {
       if (sel) sel.value = String(tabId);
     }
     if (!tab || !tabId) {
-      throw new Error("\u6CA1\u6709\u627E\u5230 DeepSeek / DSH \u9875\u9762\u3002\u8BF7\u5148\u6253\u5F00 chat.deepseek.com \u7684\u5BF9\u8BDD\u9875\u6216 DSH \u754C\u9762\uFF08127.0.0.1:3080\uFF09\uFF0C\u56DE\u5230\u672C\u9875\u70B9\u300C\u5237\u65B0\u5217\u8868\u300D\u540E\u91CD\u8BD5\u3002");
+      throw new Error("\u6CA1\u6709\u627E\u5230 DeepSeek / Gemini / DSH \u9875\u9762\u3002\u8BF7\u5148\u6253\u5F00 chat.deepseek.com\u3001gemini.google.com \u7684\u5BF9\u8BDD\u9875\u6216 DSH \u754C\u9762\uFF08127.0.0.1:3080\uFF09\uFF0C\u56DE\u5230\u672C\u9875\u70B9\u300C\u5237\u65B0\u5217\u8868\u300D\u540E\u91CD\u8BD5\u3002");
     }
     const { injected } = await ensureContentScriptInTab(tabId);
     const resp = await sendToTab(tabId, { type: "DSX_DIAGNOSE" });

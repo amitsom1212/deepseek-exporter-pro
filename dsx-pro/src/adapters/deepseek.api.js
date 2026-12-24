@@ -20,6 +20,7 @@
  */
 
 import { createTurn, createImage, ROLE, SLOTS } from '../core/model.js';
+import { ReferenceCollector } from '../core/references.js';
 
 const BASE = 'https://chat.deepseek.com';
 const TOKEN_KEY = 'userToken';
@@ -78,13 +79,37 @@ export async function apiFetch(path, timeoutMs = 30000) {
   }
 }
 
+/** 将任意秒/毫秒级时间戳规整为毫秒 */
+export function normalizeTimestampMs(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n < 10000000000 ? n * 1000 : n;
+}
+
+/**
+ * 检查一页会话是否已全部在时间锚点 boundary（ms）之前，用于分页提前终止。
+ */
+export function isPagePastBoundary(items, boundaryMs) {
+  if (!boundaryMs || !Array.isArray(items) || items.length === 0) return false;
+  let hasValid = false;
+  for (const item of items) {
+    const t = normalizeTimestampMs(item?.updated_at ?? item?.updatedAt);
+    if (t === null) continue;
+    if (t > boundaryMs) return false;
+    hasValid = true;
+  }
+  return hasValid;
+}
+
 /**
  * 拉取全部会话（自动翻页）。
- * @param {{onPage?: (count:number)=>void, maxPages?: number}} [opts]
+ * @param {{onPage?: (count:number)=>void, maxPages?: number, boundary?: number|null}} [opts]
  * @returns {Promise<Array<{id:string, title:string, updated_at:number}>>}
  */
 export async function fetchSessionList(opts = {}) {
   const maxPages = opts.maxPages || 200;
+  const boundaryMs = normalizeTimestampMs(opts.boundary);
   const out = [];
   const seen = new Set();
   let url = '/api/v0/chat_session/fetch_page?lte_cursor.pinned=false';
@@ -106,6 +131,7 @@ export async function fetchSessionList(opts = {}) {
       added++;
     }
     if (opts.onPage) opts.onPage(out.length);
+    if (boundaryMs && isPagePastBoundary(items, boundaryMs)) break;
     if (!biz.has_more || items.length === 0 || added === 0) break;
     const last = items[items.length - 1];
     if (!last || !last.updated_at) break;
@@ -187,6 +213,7 @@ function contentToText(value, depth = 0) {
 function classifyFragmentType(type) {
   const t = String(type == null ? '' : type).toUpperCase();
   if (!t) return '';
+  if (/^(?:SEARCH|TOOL_SEARCH|TOOL_OPEN|CITATION)$/.test(t)) return 'search';
   if (/THINK|REASON/.test(t)) return 'thinking';
   if (/REQUEST|QUESTION|PROMPT|USER|INPUT/.test(t)) return 'question';
   if (/RESPONSE|ANSWER|REPLY|CONTENT|TEXT|OUTPUT|MESSAGE/.test(t)) return 'answer';
@@ -226,7 +253,7 @@ export function extractMessageParts(msg) {
     : Array.isArray(msg.content_fragments) ? msg.content_fragments
       : [];
   if (frags.length) {
-    const buckets = { question: [], thinking: [], answer: [], other: [] };
+    const buckets = { question: [], thinking: [], answer: [], search: [], other: [] };
     for (const f of frags) {
       if (f == null) continue;
       if (typeof f === 'string') {
@@ -234,10 +261,11 @@ export function extractMessageParts(msg) {
         continue;
       }
       const type = f.type != null ? f.type : (f.fragment_type != null ? f.fragment_type : f.kind);
-      const text = contentToText(f);
       parts.fragmentTypes.push(String(type == null ? '?' : type));
-      if (!text) continue;
       const kind = classifyFragmentType(type);
+      if (kind === 'search') continue; // SEARCH / TOOL_SEARCH 由引用收集器专门解析
+      const text = contentToText(f);
+      if (!text) continue;
       buckets[kind || 'other'].push(text);
     }
     parts.question = buckets.question.join('\n\n');
@@ -450,11 +478,74 @@ function mergeAdjacent(turns) {
         if (t.answer) last.answer = [last.answer, t.answer].filter(Boolean).join('\n\n');
       }
       last.images = last.images.concat(t.images.filter(x => !last.images.some(y => y.src === x.src)));
+      if (Array.isArray(t.references) && t.references.length) {
+        const seenNum = new Set((last.references || []).map(r => r.num));
+        last.references = (last.references || []).concat(t.references.filter(r => !seenNum.has(r.num)));
+      }
       continue;
     }
     out.push(t);
   }
   return out;
+}
+
+/**
+ * 为单条助手消息解析 DeepSeek 搜索/工具引用，并注册到全局 ReferenceCollector。
+ */
+function buildMessageCitationContext(msg, refCollector) {
+  const fragments = Array.isArray(msg?.fragments) ? msg.fragments : [];
+  const fragMap = new Map(fragments.filter(f => f && f.id != null).map(f => [f.id, f]));
+  const respFrag = fragments.find(f => String(f?.type || '').toUpperCase() === 'RESPONSE');
+  const refMap = new Map();
+  const citeMap = new Map();
+  const msgRefs = [];
+  const addRef = (url, title) => {
+    if (!url) return null;
+    const num = refCollector.add(title || '', url);
+    msgRefs.push({ num, title: title || '', url });
+    return num;
+  };
+
+  const references = respFrag?.references || msg?.references || [];
+  references.forEach((ref, idx) => {
+    const target = fragMap.get(ref?.id);
+    const u = target?.result?.url || ref?.url;
+    const t = target?.result?.title || ref?.title || '';
+    const num = addRef(u, t);
+    if (num) refMap.set(idx, num);
+  });
+
+  for (const frag of fragments) {
+    const t = String(frag?.type || '').toUpperCase();
+    if (t === 'SEARCH' || t === 'TOOL_SEARCH') {
+      for (const r of (frag.results || [])) {
+        if (r && r.cite_index !== undefined && r.cite_index !== null && r.cite_index !== '' && r.url) {
+          const num = addRef(r.url, r.title || '');
+          if (num) citeMap.set(String(r.cite_index), num);
+        }
+      }
+    }
+  }
+
+  return { refMap, citeMap, msgRefs };
+}
+
+function replaceCitations(text, { refMap, citeMap }) {
+  if (!text) return '';
+  let out = String(text);
+  if (refMap.size > 0 || /\[reference:\d+\]/.test(out)) {
+    out = out.replace(/\[reference:(\d+)\]/g, (_, nStr) => {
+      const num = refMap.get(parseInt(nStr, 10));
+      return num ? `[${num}]` : '';
+    });
+  }
+  if (citeMap.size > 0 || /\[citation:\d+\]/.test(out)) {
+    out = out.replace(/\[citation:(\d+)\]/g, (_, nStr) => {
+      const num = citeMap.get(nStr);
+      return num ? `[${num}]` : `[${nStr}]`;
+    });
+  }
+  return out.replace(/(\[\d+\])(?:\s*\1)+/g, '$1');
 }
 
 /**
@@ -478,6 +569,8 @@ export function apiToTurns(data) {
     lastApiShape.firstMessageHasContent = !!(first && first.content);
   } catch (e) { /* 诊断信息不影响主流程 */ }
 
+  const refCollector = new ReferenceCollector();
+
   for (const msg of branch) {
     const role = String(msg.role || '').toUpperCase() === 'USER' ? ROLE.USER : ROLE.ASSISTANT;
     const turn = createTurn({
@@ -493,9 +586,11 @@ export function apiToTurns(data) {
       turn.question = parts.question || parts.answer;
       turn.images = collectImageAssetsFromMessage(msg, SLOTS.QUESTION);
     } else {
-      turn.thinking = parts.thinking;
-      turn.answer = parts.answer || parts.question;
+      const citeCtx = buildMessageCitationContext(msg, refCollector);
+      turn.thinking = replaceCitations(parts.thinking, citeCtx);
+      turn.answer = replaceCitations(parts.answer || parts.question, citeCtx);
       turn.images = collectImageAssetsFromMessage(msg, SLOTS.ANSWER);
+      turn.references = citeCtx.msgRefs;
     }
     raw.push(turn);
   }

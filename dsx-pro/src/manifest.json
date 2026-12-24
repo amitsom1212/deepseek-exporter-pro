@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DeepSeek 对话导出 Pro",
-  "version": "1.1.4",
+  "version": "1.2.1",
   "description": "DeepSeek / DSH 对话导出：逐条勾选提问·思考·回答·图片，批量导出到指定文件夹，支持 Markdown 与含可编辑公式的 DOCX，并可接入 AI 按学科归类归档。",
   "minimum_chrome_version": "109",
   "permissions": [
@@ -14,6 +14,8 @@
   "host_permissions": [
     "*://chat.deepseek.com/*",
     "*://*.deepseek.com/*",
+    "*://gemini.google.com/*",
+    "https://*.googleusercontent.com/*",
     "http://127.0.0.1/*",
     "http://localhost/*",
     "https://api.deepseek.com/*",
@@ -29,7 +31,8 @@
   "content_scripts": [
     {
       "matches": [
-        "*://chat.deepseek.com/*"
+        "*://chat.deepseek.com/*",
+        "*://gemini.google.com/*"
       ],
       "js": [
         "content/index.js"

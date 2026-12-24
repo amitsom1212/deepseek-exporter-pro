@@ -11,6 +11,7 @@
 import { SLOTS, SLOT_LABELS, ROLE, ROLE_LABELS, turnToMarkdown, turnContentInfo } from './model.js';
 import { markdownToPlain } from './domToMarkdown.js';
 import { safeName } from './filename.js';
+import { formatRefLine } from './references.js';
 
 /**
  * 为一组图片分配文件名。
@@ -128,6 +129,7 @@ export function buildMarkdown(input) {
   }
 
   const bodies = [];
+  const collectedRefs = new Map();
   let kept = 0;
   let skipped = 0;
   for (const turn of turns) {
@@ -143,12 +145,26 @@ export function buildMarkdown(input) {
       skipped++;
       continue;
     }
+    if (s.answer && Array.isArray(turn.references)) {
+      for (const r of turn.references) {
+        if (r && r.num != null && !collectedRefs.has(r.num)) {
+          collectedRefs.set(r.num, r);
+        }
+      }
+    }
     bodies.push(md.trim());
     kept++;
   }
 
   const body = bodies.join(turnSeparator);
   let merged = head ? `${head}\n\n---\n\n${body}\n` : `${body}\n`;
+  if (collectedRefs.size > 0) {
+    const refLines = ['### References', ''];
+    for (const r of [...collectedRefs.values()].sort((a, b) => a.num - b.num)) {
+      refLines.push(formatRefLine(r.num, r.title, r.url));
+    }
+    merged += `\n---\n\n${refLines.join('\n')}\n`;
+  }
   // 正文里仍在指向远端的图片 → 换成我们确实存下来的本地路径
   if (inlineImagePathMap && inlineImagePathMap.size > 0) {
     merged = rewriteInlineImagePaths(merged, inlineImagePathMap);
@@ -187,6 +203,17 @@ export function buildJson(input) {
     url: meta.url || '',
     exportedAt: meta.timeIso || new Date().toISOString(),
     selection: SLOTS.filter(s => slots[s]),
+    references: (() => {
+      const m = new Map();
+      for (const t of turns) {
+        const s = t.__slots || slots;
+        if (!s.answer || !Array.isArray(t.references)) continue;
+        for (const r of t.references) {
+          if (r && r.num != null && !m.has(r.num)) m.set(r.num, r);
+        }
+      }
+      return m.size ? [...m.values()].sort((a, b) => a.num - b.num) : undefined;
+    })(),
     messages: turns.map(t => {
       const s = t.__slots || slots;
       const info = turnContentInfo(t, s);
@@ -246,6 +273,22 @@ export function buildBatchIndex(entries, meta = {}) {
     lines.push('');
   }
 
+  return lines.join('\n');
+}
+
+/** 批量导出失败清单 */
+export function buildFailureReport(failures, meta = {}) {
+  const lines = ['# 批量导出失败清单', ''];
+  if (meta.site) lines.push(`> 来源站点：${meta.site}`);
+  if (meta.time) lines.push(`> 导出时间：${meta.time}`);
+  lines.push(`> 失败数量：${(failures || []).length}`);
+  lines.push('');
+  for (const item of (failures || [])) {
+    lines.push(`- **${item.title || '未命名会话'}**`);
+    if (item.id) lines.push(`  - ID：\`${item.id}\``);
+    lines.push(`  - 原因：${item.error || '未知错误'}`);
+  }
+  lines.push('');
   return lines.join('\n');
 }
 

@@ -63,10 +63,10 @@ function applyStatus(st) {
     enableActions(true);
     if (st.adapter) {
       setStatus(`已就绪 · ${st.site || st.adapter}${st.justInjected ? '（刚刚接入本页）' : ''}\n${st.title || ''}`, 'ok');
-      tipEl.textContent = '在 DeepSeek 对话页或 DSH 本地界面上，输入框旁边也会出现「导出对话」按钮。';
+      tipEl.textContent = '在 DeepSeek / Gemini 对话页或 DSH 本地界面上，输入框旁边也会出现「导出对话」按钮。';
     } else {
       setStatus('页面已连接，但没识别出支持的界面。\n请打开一个具体的对话，或在设置页点「诊断当前标签页」把报告发我。', 'warn');
-      tipEl.textContent = '提示：DeepSeek 的新会话页也能识别，但需要先打开一个已有内容的对话才能导出。';
+      tipEl.textContent = '提示：DeepSeek / Gemini 的新会话页也能识别，但需要先打开一个已有内容的对话才能导出。';
     }
     return;
   }
@@ -90,7 +90,7 @@ btnPanel.addEventListener('click', async () => {
   if (!r || !r.ok) {
     setStatus(
       r && r.error === 'NOT_SUPPORTED'
-        ? '这个页面没识别出支持的界面。请打开 DeepSeek 的对话页，或 DSH 界面。'
+        ? '这个页面没识别出支持的界面。请打开 DeepSeek / Gemini 的对话页，或 DSH 界面。'
         : '无法与页面通信，请先刷新页面再试。',
       'warn'
     );
